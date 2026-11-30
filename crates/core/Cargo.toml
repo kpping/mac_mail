@@ -1,0 +1,106 @@
+[package]
+name = "mail-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+mail-parser = { version = "0.11", features = ["full_encoding"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+zstd = "0.13"
+blake3 = "1"
+encoding_rs = "0.8"
+mail-builder = "2"
+utf7-imap = "0.3"
+
+[[example]]
+name = "import_mbox"
+
+[[example]]
+name = "import_tree"
+
+[[example]]
+name = "bench_search"
+
+[[example]]
+name = "dedup_probe"
+
+[[example]]
+name = "verify_store"
+
+[[example]]
+name = "bench_list"
+
+[[example]]
+name = "inspect"
+
+[[example]]
+name = "render_all"
+
+[[example]]
+name = "loss_check"
+
+[[example]]
+name = "rich_equiv"
+
+[[example]]
+name = "html_ctx"
+
+[[example]]
+name = "table_scan"
+
+[[example]]
+name = "table_check"
+
+[[example]]
+name = "table_find"
+
+[[example]]
+name = "hdr"
+
+[[example]]
+name = "repair_subjects"
+
+[[example]]
+name = "table_info"
+
+[[example]]
+name = "body_scan"
+
+[[example]]
+name = "quote_scan"
+
+[[example]]
+name = "style_scan"
+
+[[example]]
+name = "web_look_check"
+
+[[example]]
+name = "fold_probe"
+
+[[example]]
+name = "fold_time"
+
+[[example]]
+name = "find_chain"
+
+[[example]]
+name = "one_msg"
+
+[[example]]
+name = "shred_scan"
+
+[[example]]
+name = "wrap_scan"
+
+[[example]]
+name = "wrap_show"
+
+[[example]]
+name = "wrap_scan2"
+
+[[example]]
+name = "import_applemail"
+
+[[example]]
+name = "time_sidebar"

@@ -1,0 +1,15 @@
+[package]
+name = "mmail"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+mail-core = { path = "../core" }
+mail-sync = { path = "../sync" }
+tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+objc2-web-kit = "0.3"
+block2 = "0.6"

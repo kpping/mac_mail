@@ -1,0 +1,605 @@
+//! Raw message -> what a reading pane shows. Plain text only: remote content is never loaded.
+use crate::compose::Mailbox;
+use mail_parser::{Address, MessageParser, MimeHeaders, PartType};
+
+/// Display cap, so a multi-megabyte text body cannot stall the text view.
+pub const BODY_CAP: usize = 512 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    pub name: String,
+    pub content_type: String,
+    pub size: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Rendered {
+    pub subject: String,
+    pub from: String,
+    pub to: String,
+    pub cc: String,
+    /// Unix seconds, 0 if the message has no usable Date.
+    pub date: i64,
+    pub body: String,
+    pub truncated: bool,
+    /// True when the body text came from the HTML part (the sender's plain text was missing, junk, or flattened a table).
+    pub body_from_html: bool,
+    /// Real attachments only: images embedded in the HTML body (Content-ID) are not listed.
+    pub attachments: Vec<Attachment>,
+    /// How many embedded (inline) parts were left out of `attachments`.
+    pub inline_parts: usize,
+    /// For replies: structured addresses and threading ids.
+    pub from_list: Vec<Mailbox>,
+    pub to_list: Vec<Mailbox>,
+    pub cc_list: Vec<Mailbox>,
+    pub reply_to_list: Vec<Mailbox>,
+    /// With angle brackets, e.g. "<abc@host>". Empty if the message has none.
+    pub message_id: String,
+    pub references: Vec<String>,
+}
+
+/// How much raw source the Source tab shows. The structure outline and headers are always complete.
+pub const SOURCE_CAP: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceView {
+    /// MIME tree, one part per line, indented by nesting depth.
+    pub structure: String,
+    /// Headers and body exactly as stored (lossy UTF-8 for display), capped at `SOURCE_CAP` bytes.
+    pub raw: String,
+    pub truncated: bool,
+    pub total_bytes: usize,
+}
+
+impl SourceView {
+    /// What the Source tab shows, as one string.
+    pub fn text(&self) -> String {
+        let note = if self.truncated { format!("\n\n[showing the first {} KB of {} KB]", SOURCE_CAP / 1024, self.total_bytes.div_ceil(1024)) } else { String::new() };
+        format!("MIME structure\n{}\n\nSource ({} bytes)\n{}{}", self.structure, self.total_bytes, self.raw, note)
+    }
+}
+
+fn describe(p: &mail_parser::MessagePart<'_>) -> String {
+    let ct = p.content_type().map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or(""))).unwrap_or_else(|| "text/plain (default)".into());
+    let mut out = ct;
+    if let Some(cs) = p.content_type().and_then(|c| c.attribute("charset")) { out += &format!("; charset={cs}"); }
+    if let Some(e) = p.content_transfer_encoding() { out += &format!("; {e}"); }
+    if let Some(d) = p.content_disposition() { out += &format!("; {}", d.ctype()); }
+    if let Some(n) = p.attachment_name() { out += &format!("; name=\"{n}\""); }
+    if let Some(c) = p.content_id() { out += &format!("; cid=<{c}>"); }
+    if !matches!(p.body, PartType::Multipart(_)) { out += &format!("; {} bytes", p.len()); }
+    out
+}
+
+fn walk(m: &mail_parser::Message<'_>, id: usize, depth: usize, out: &mut String, seen: &mut usize) {
+    *seen += 1;
+    if *seen > 2000 { return; } // a hostile message cannot make this run forever
+    let Some(p) = m.parts.get(id) else { return };
+    out.push_str(&format!("{}{}\n", "  ".repeat(depth + 1), describe(p)));
+    match &p.body {
+        PartType::Multipart(children) => for &c in children { walk(m, c as usize, depth + 1, out, seen); },
+        PartType::Message(_) => out.push_str(&format!("{}(embedded message)\n", "  ".repeat(depth + 2))),
+        _ => {}
+    }
+}
+
+pub fn source_view(raw: &[u8]) -> SourceView {
+    let mut structure = String::new();
+    match MessageParser::default().parse(raw) {
+        Some(m) => { let mut seen = 0; walk(&m, 0, 0, &mut structure, &mut seen); if structure.is_empty() { structure.push_str("  (empty)\n"); } }
+        None => structure.push_str("  (not a parseable message)\n"),
+    }
+    let structure = structure.trim_end().to_string();
+    let truncated = raw.len() > SOURCE_CAP;
+    let shown = &raw[..raw.len().min(SOURCE_CAP)];
+    SourceView { structure, raw: String::from_utf8_lossy(shown).replace('\r', ""), truncated, total_bytes: raw.len() }
+}
+
+/// The data tables of a message (from its HTML), in reading order, for "copy table".
+pub fn message_tables(raw: &[u8]) -> Vec<crate::html_text::TableData> {
+    let Some(m) = MessageParser::default().parse(raw) else { return vec![] };
+    let html: String = m.html_body.iter().filter_map(|&i| match &m.parts[i as usize].body { PartType::Html(h) => Some(h.to_string()), _ => None }).collect::<Vec<_>>().join("\n");
+    if html.is_empty() { vec![] } else { crate::html_text::data_tables(&html) }
+}
+
+/// Largest embedded image we will hand to the system image decoder.
+pub const IMAGE_CAP: usize = 8 * 1024 * 1024;
+
+/// The document the Rich tab shows: the HTML if there is any (styled), otherwise the plain text as one style.
+pub fn rich_body(raw: &[u8]) -> crate::html_text::RichDoc {
+    use crate::html_text::{html_to_rich, RichDoc, Run, Style};
+    let Some(m) = MessageParser::default().parse(raw) else { return RichDoc::default() };
+    let join = |idx: &[u32], want_html: bool| -> String {
+        idx.iter().filter_map(|&i| match (&m.parts[i as usize].body, want_html) {
+            (PartType::Text(t), false) => Some(t.to_string()),
+            (PartType::Html(h), true) => Some(h.to_string()),
+            _ => None,
+        }).collect::<Vec<_>>().join("\n")
+    };
+    let html = join(&m.html_body, true);
+    if !html.trim().is_empty() {
+        let doc = html_to_rich(&html);
+        if !doc.text.trim().is_empty() { return doc; }
+    }
+    let plain = join(&m.text_body, false);
+    let text: String = crate::textnorm::normalize_text(&plain.chars().take(BODY_CAP).collect::<String>());
+    let len = text.len();
+    RichDoc { runs: if len > 0 { vec![Run { start: 0, end: len, style: Style::default() }] } else { vec![] }, text, ..Default::default() }
+}
+
+/// An embedded image by Content-ID: only PNG, JPEG or GIF, only up to `IMAGE_CAP`, only when the message really
+/// carries it. Returns (mime type, bytes).
+pub fn inline_image(raw: &[u8], cid: &str) -> Option<(String, Vec<u8>)> {
+    let m = MessageParser::default().parse(raw)?;
+    let want = cid.trim().trim_start_matches("cid:").trim_matches(['<', '>']);
+    let part = m.parts.iter().find(|p| p.content_id().map(|c| c.trim_matches(['<', '>'])) == Some(want))?;
+    let ct = part.content_type()?;
+    let mime = format!("{}/{}", ct.ctype().to_ascii_lowercase(), ct.subtype().unwrap_or("").to_ascii_lowercase());
+    if !matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/gif") { return None; }
+    let data = part.contents();
+    if data.is_empty() || data.len() > IMAGE_CAP { return None; }
+    // trust the bytes, not the label: the header must match the claimed type
+    let ok = match mime.as_str() { "image/png" => data.starts_with(b"\x89PNG\r\n\x1a\n"), "image/gif" => data.starts_with(b"GIF8"), _ => data.starts_with(&[0xFF, 0xD8, 0xFF]) };
+    ok.then(|| (mime, data.to_vec()))
+}
+
+/// Plain-text alternatives generated by some clients (Outlook turns image alt text into endless repeats) are junk:
+/// one word making up a large share of a long text is the tell.
+fn looks_degenerate(t: &str) -> bool {
+    let words: Vec<&str> = t.split_whitespace().collect();
+    if words.len() < 12 { return false; }
+    let mut counts = std::collections::HashMap::<&str, usize>::new();
+    for w in &words { *counts.entry(w).or_default() += 1; }
+    let top = counts.values().copied().max().unwrap_or(0);
+    top * 100 / words.len() >= 40
+}
+
+/// Prefer the sender's plain text, unless it is junk or only a stub ("view this email in your browser") next to a real HTML body.
+pub fn choose_body(plain: &str, html_text: &str) -> String { choose_body_with_tables(plain, html_text, false) }
+
+/// As `choose_body`. When the HTML holds a recognised data table, the sender's plain-text alternative has almost always
+/// flattened it into loose lines (labels one per line, values run together), so the HTML-derived text, which lays the
+/// table out as records, is used instead, unless it is far shorter than the plain text (then something else is going on).
+pub fn choose_body_with_tables(plain: &str, html_text: &str, html_has_data_table: bool) -> String {
+    choose_body_full(plain, html_text, html_has_data_table, false)
+}
+
+/// As above, and `html_has_table` (any table at all) lets the HTML win when the plain part is cell-per-paragraph
+/// (Outlook writes every table cell as its own paragraph, with a blank line between).
+pub fn choose_body_full(plain: &str, html_text: &str, html_has_data_table: bool, html_has_table: bool) -> String {
+    let (p, h) = (plain.trim(), html_text.trim());
+    if h.is_empty() { return p.to_string(); }
+    if p.is_empty() { return h.to_string(); }
+    let stub = p.chars().count() < 120 && h.chars().count() > p.chars().count() * 4;
+    let table_wins = html_has_data_table && h.chars().count() * 2 >= p.chars().count();
+    let shredded = html_has_table && cell_per_paragraph(p) && h.chars().count() * 2 >= p.chars().count() && html_covers(p, h);
+    if looks_degenerate(p) || stub || table_wins || shredded || rewrapped(p, h) { h.to_string() } else { plain.to_string() }
+}
+
+/// The plain part says exactly what the HTML says (ignoring whitespace and ASCII punctuation) in the same paragraphs, but breaks
+/// lines inside them: the sender's client wrapped it at a column limit (Thai has no spaces, so the break can fall mid-sentence
+/// or even mid-word). The HTML keeps the paragraph whole, as the sender saw it. Plain parts with `>` quote markers stay,
+/// because quote folding reads those.
+pub fn rewrapped(p: &str, h: &str) -> bool {
+    let key = |t: &str| -> String { t.chars().filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation() && *c != '\u{200b}' && *c != '\u{feff}').collect() };
+    let shape = |t: &str| -> (usize, usize) {
+        let (mut lines, mut paras, mut inside) = (0, 0, false);
+        for l in t.lines() { if l.trim().is_empty() { inside = false } else { lines += 1; if !inside { paras += 1; inside = true } } }
+        (lines, paras)
+    };
+    if p.lines().any(|l| l.trim_start().starts_with('>')) { return false; }
+    let ((pl, pp), (hl, hp)) = (shape(p), shape(h));
+    if pl > hl && pp == hp && key(p) == key(h) { return true; }
+    // Looser: Outlook also adds `<mailto:..>` tokens and spacer lines. Every 6-character run of the plain text (links dropped,
+    // whitespace and ASCII punctuation ignored) must occur in the HTML text, so nothing of the plain part is lost, and the plain
+    // part must have at least two more lines (a difference in blank lines alone is not worth a switch).
+    if pl < hl + 2 { return false; }
+    let (kp, kh): (Vec<char>, Vec<char>) = (key(&strip_link_tokens(p)).chars().collect(), key(h).chars().collect());
+    if kp.len() < 40 || kh.len() < 40 { return false; }
+    let grams = |k: &[char]| -> std::collections::HashSet<Vec<char>> { k.windows(6).map(|w| w.to_vec()).collect() };
+    let (gp, gh) = (grams(&kp), grams(&kh));
+    gp.is_subset(&gh) && gh.iter().filter(|g| gp.contains(*g)).count() * 10 >= gh.len() * 9
+}
+
+/// Drop `<mailto:..>` and `<http..>` tokens, which some clients add after every address or link in the plain part.
+fn strip_link_tokens(t: &str) -> String {
+    let (mut out, mut rest) = (String::with_capacity(t.len()), t);
+    while let Some(i) = rest.find('<') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        let low: String = tail.chars().take(8).collect::<String>().to_ascii_lowercase();
+        match tail.find('>') {
+            Some(j) if (low.starts_with("<mailto:") || low.starts_with("<http")) && j < 600 => rest = &tail[j + 1..],
+            _ => { out.push('<'); rest = &tail[1..]; }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The HTML text must hold (nearly) every word of the plain text, so switching to it never loses content.
+fn html_covers(p: &str, h: &str) -> bool {
+    let words = |t: &str| -> std::collections::HashSet<String> {
+        t.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase()).filter(|w| w.chars().count() >= 3 && !w.chars().all(|c| c.is_ascii_digit())).collect()
+    };
+    let (pw, hw) = (words(p), words(h));
+    pw.difference(&hw).count() * 100 <= pw.len() * 5
+}
+
+/// A plain text made mostly of one short line per paragraph: a table whose cells were written out one by one.
+fn cell_per_paragraph(p: &str) -> bool {
+    // paragraphs = runs of non-blank lines (line endings may be CRLF, blank lines may hold spaces)
+    let (mut paras, mut short, mut lines_in, mut chars) = (0usize, 0usize, 0usize, 0usize);
+    let mut close = |lines_in: &mut usize, chars: &mut usize, paras: &mut usize, short: &mut usize| {
+        if *lines_in > 0 { *paras += 1; if *lines_in == 1 && *chars <= 40 { *short += 1; } }
+        *lines_in = 0; *chars = 0;
+    };
+    for l in p.lines() {
+        let t = l.trim();
+        if t.is_empty() { close(&mut lines_in, &mut chars, &mut paras, &mut short); } else { lines_in += 1; chars += t.chars().count(); }
+    }
+    close(&mut lines_in, &mut chars, &mut paras, &mut short);
+    paras >= 20 && short * 100 / paras >= 75
+}
+
+fn mailboxes(a: Option<&Address<'_>>) -> Vec<Mailbox> {
+    let Some(a) = a else { return vec![] };
+    a.iter().filter_map(|x| {
+        let addr = x.address()?.to_string();
+        Some(Mailbox { name: x.name().filter(|n| !n.is_empty()).map(String::from), addr })
+    }).collect()
+}
+
+fn addrs(a: Option<&Address<'_>>) -> String {
+    let Some(a) = a else { return String::new() };
+    a.iter()
+        .map(|x| match (x.name(), x.address()) {
+            (Some(n), Some(e)) if !n.is_empty() => format!("{n} <{e}>"),
+            (_, Some(e)) => e.to_string(),
+            (Some(n), None) => n.to_string(),
+            _ => String::new(),
+        })
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub fn render(raw: &[u8]) -> Option<Rendered> {
+    let m = MessageParser::default().parse(raw)?;
+    // The plain and HTML alternatives, read separately so we can pick the better one.
+    let text_of = |idx: &[u32], want_html: bool| -> String {
+        idx.iter().filter_map(|&i| match (&m.parts[i as usize].body, want_html) {
+            (PartType::Text(t), false) => Some(t.to_string()),
+            (PartType::Html(h), true) => Some(h.to_string()),
+            _ => None,
+        }).collect::<Vec<_>>().join("\n")
+    };
+    let plain = text_of(&m.text_body, false);
+    let html = text_of(&m.html_body, true);
+    let html_text = if html.is_empty() { String::new() } else { crate::html_text::html_to_text(&html) };
+    let has_table = !html.is_empty() && !crate::html_text::data_tables(&html).is_empty();
+    let has_any_table = !html.is_empty() && html.to_ascii_lowercase().contains("<table");
+    let mut body = crate::textnorm::normalize_text(&choose_body_full(&plain, &html_text, has_table, has_any_table));
+    let body_from_html = !html_text.trim().is_empty() && body == html_text.trim();
+    let mut truncated = false;
+    if body.len() > BODY_CAP {
+        let mut n = BODY_CAP;
+        while !body.is_char_boundary(n) { n -= 1; }
+        body.truncate(n);
+        truncated = true;
+    }
+    let is_inline = |a: &mail_parser::MessagePart<'_>| {
+        a.content_id().is_some() && !a.content_disposition().is_some_and(|d| d.ctype().eq_ignore_ascii_case("attachment"))
+    };
+    let inline_parts = m.attachments().filter(|a| is_inline(a)).count();
+    let attachments = m
+        .attachments()
+        .filter(|a| !is_inline(a))
+        .map(|a| Attachment {
+            name: a.attachment_name().unwrap_or("(unnamed)").to_string(),
+            content_type: a
+                .content_type()
+                .map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("")))
+                .unwrap_or_default(),
+            size: a.len(),
+        })
+        .collect();
+    Some(Rendered {
+        subject: crate::headers::repair(raw, "subject", m.subject().unwrap_or("")),
+        from: addrs(m.from()),
+        to: addrs(m.to()),
+        cc: addrs(m.cc()),
+        date: m.date().map(|d| d.to_timestamp()).unwrap_or(0),
+        body,
+        truncated,
+        body_from_html,
+        attachments,
+        inline_parts,
+        from_list: mailboxes(m.from()),
+        to_list: mailboxes(m.to()),
+        cc_list: mailboxes(m.cc()),
+        reply_to_list: mailboxes(m.reply_to()),
+        message_id: m.message_id().map(|i| format!("<{i}>")).unwrap_or_default(),
+        references: m.references().as_text_list().map(|l| l.iter().map(|r| format!("<{r}>")).collect()).unwrap_or_default(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plain_part_wrapped_by_the_sender_client_yields_to_the_html_paragraphs() {
+        // Outlook wrapped the plain part after the comma (no space to break on); the HTML keeps one paragraph.
+        let plain = "เรียน\r\n\r\nทีมงาน ขอส่งสรุปรายการทีมงาน,\r\nหัวหน้า รวมถึงสรุปผลรายการ\r\n\r\nขอบคุณ";
+        let html = "เรียน\n\nทีมงาน ขอส่งสรุปรายการทีมงาน,หัวหน้า รวมถึงสรุปผลรายการ\n\nขอบคุณ";
+        assert!(rewrapped(plain.trim(), html));
+        assert_eq!(choose_body(plain, html), html);
+        // different words: the plain part stays
+        assert_eq!(choose_body(plain, &html.replace("ขอบคุณ", "ขอบใจ")), plain);
+        // different paragraphs (html split in two): the plain part stays
+        assert!(!rewrapped(plain.trim(), &html.replace("หัวหน้า", "\n\nหัวหน้า")));
+        // quote markers are kept: quote folding reads them
+        let quoted = "> a b c d\n> e f g h\n";
+        assert!(!rewrapped(quoted, "a b c d e f g h"));
+        // an unwrapped plain part is never touched
+        assert!(!rewrapped("one line", "one line"));
+    }
+
+    #[test]
+    fn a_wrapped_plain_part_with_link_tokens_and_spacer_lines_yields_to_the_html() {
+        let plain = "เรียน คุณ\r\n\r\n\r\nรายงานรายการค้างในระบบ ขอให้ หัวหน้าทุกท่าน\r\nดำเนินการตรวจสอบ ให้ครบถ้วน\r\n\r\n\r\nE-mail: <mailto:a@x.co>\r\n\r\nขอบคุณมากครับ ทีมงาน\r\nฝ่ายบริการ";
+        let html = "เรียน คุณ\n\nรายงานรายการค้างในระบบ ขอให้ หัวหน้าทุกท่านดำเนินการตรวจสอบ ให้ครบถ้วน\n\nE-mail:\n\nขอบคุณมากครับ ทีมงานฝ่ายบริการ";
+        assert!(rewrapped(plain, html));
+        assert_eq!(choose_body(plain, html), html);
+        // plain holds a line the HTML lacks: it stays
+        assert!(!rewrapped(&format!("{plain}\r\nสาขาตัวอย่าง โทร 000-111-222 ต่อ 5"), html));
+        // only blank lines differ: it stays
+        assert!(!rewrapped("เรียน คุณ ทีมงาน ฝ่ายบริการ ขอบคุณมากครับ ผู้จัดการ\n\n\nรายงานรายการค้างในระบบ ขอให้ดำเนินการ", "เรียน คุณ ทีมงาน ฝ่ายบริการ ขอบคุณมากครับ ผู้จัดการ\n\nรายงานรายการค้างในระบบ ขอให้ดำเนินการ"));
+    }
+
+    #[test]
+    fn a_cell_per_paragraph_plain_text_yields_to_the_html_table_but_never_loses_words() {
+        let cells: String = (0..30).map(|i| format!("<td>ช่อง{i}</td>")).collect();
+        let html = format!("<html><body><p>intro text here</p><table><tr>{cells}</tr></table></body></html>");
+        let plain: String = std::iter::once("intro text here".to_string()).chain((0..30).map(|i| format!("ช่อง{i}"))).collect::<Vec<_>>().join("\n\n");
+        let raw = format!("From: a@x.com\r\nSubject: s\r\nContent-Type: multipart/alternative; boundary=A\r\n\r\n--A\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{plain}\r\n--A\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}\r\n--A--\r\n");
+        let r = render(raw.as_bytes()).unwrap();
+        assert!(r.body_from_html, "{}", r.body);
+        assert!(r.body.lines().any(|l| l.contains("ช่อง0") && l.contains("ช่อง29")), "cells share a line: {}", r.body);
+        // the same shape, but the plain part has words the HTML does not: keep the sender's plain text
+        let extra: String = (0..30).map(|i| format!("\n\nเพิ่มเติม{i}")).collect();
+        let raw2 = raw.replace("\r\n--A\r\nContent-Type: text/html", &format!("{extra}\r\n--A\r\nContent-Type: text/html"));
+        assert!(!render(raw2.as_bytes()).unwrap().body_from_html);
+    }
+
+    #[test]
+    fn multilingual_headers_and_body() {
+        // Subject and display names are RFC 2047 encoded (Thai, Japanese); body is Chinese + emoji.
+        let raw = "From: =?UTF-8?B?4Liq4Lih4LiK4Liy4Lii?= <somchai@example.co.th>\r\n\
+                   To: =?UTF-8?B?55Sw5Lit5aSq6YOO?= <tanaka@example.jp>, plain@example.com\r\n\
+                   Subject: =?UTF-8?B?4Lib4Lij4Liw4LiK4Li44Lih?= =?UTF-8?B?4LiZ4Li44LmJ4LiZ?=\r\n\
+                   Date: Mon, 02 Mar 2026 10:30:00 +0700\r\n\
+                   Content-Type: text/plain; charset=utf-8\r\n\r\n你好，世界 🎉\r\n".as_bytes();
+        let r = render(raw).unwrap();
+        assert_eq!(r.from, "สมชาย <somchai@example.co.th>");
+        assert_eq!(r.to, "田中太郎 <tanaka@example.jp>, plain@example.com");
+        assert_eq!(r.subject, "ประชุมนุ้น");
+        assert!(r.body.contains("你好，世界 🎉"));
+        assert_eq!(r.date, 1772422200);
+    }
+
+    #[test]
+    fn legacy_charsets_decode() {
+        let mut raw = b"From: a@x.com\r\nSubject: sj\r\nContent-Type: text/plain; charset=Shift_JIS\r\nContent-Transfer-Encoding: 8bit\r\n\r\n".to_vec();
+        raw.extend_from_slice(&[0x93, 0xfa, 0x96, 0x7b, 0x8c, 0xea]);
+        assert!(render(&raw).unwrap().body.contains("日本語"));
+        // Thai in the old Windows/ISO charset (TIS-620 / windows-874): "สวัสดี"
+        let mut thai = b"From: a@x.com\r\nSubject: t\r\nContent-Type: text/plain; charset=windows-874\r\nContent-Transfer-Encoding: 8bit\r\n\r\n".to_vec();
+        thai.extend_from_slice(&[0xCA, 0xC7, 0xD1, 0xCA, 0xB4, 0xD5]);
+        assert!(render(&thai).unwrap().body.contains("สวัสดี"));
+    }
+
+    #[test]
+    fn html_only_mail_becomes_text_and_never_leaks_markup_or_scripts() {
+        let raw = b"From: a@x.com\r\nSubject: h\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><head><style>p{color:red}</style></head><body><p>Hello <b>world</b></p><script>alert(1)</script><img src=\"https://tracker.example/p.gif\"></body></html>\r\n";
+        let r = render(raw).unwrap();
+        assert!(r.body.contains("Hello") && r.body.contains("world"), "{:?}", r.body);
+        assert!(!r.body.contains('<') && !r.body.contains("alert(1)") && !r.body.contains("tracker.example"), "{:?}", r.body);
+    }
+
+    #[test]
+    fn attachments_are_listed_not_inlined() {
+        let raw = "From: a@x.com\r\nSubject: s\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nsee file\r\n--B\r\nContent-Type: application/pdf; name=\"report สรุป.pdf\"\r\nContent-Disposition: attachment; filename=\"report สรุป.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nSGVsbG8=\r\n--B--\r\n".as_bytes();
+        let r = render(raw).unwrap();
+        assert_eq!(r.body.trim(), "see file");
+        assert_eq!(r.attachments.len(), 1);
+        assert_eq!((r.attachments[0].name.as_str(), r.attachments[0].content_type.as_str()), ("report สรุป.pdf", "application/pdf"));
+        assert_eq!(r.attachments[0].size, 5);
+    }
+
+    #[test]
+    fn huge_body_is_capped_on_a_char_boundary() {
+        let body = "ก".repeat(BODY_CAP); // 3 bytes per char: well over the cap
+        let raw = format!("From: a@x.com\r\nSubject: big\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}\r\n");
+        let r = render(raw.as_bytes()).unwrap();
+        assert!(r.truncated && r.body.len() <= BODY_CAP);
+        assert!(r.body.chars().all(|c| c == 'ก' || c.is_whitespace()), "must not cut a character in half");
+    }
+
+    #[test]
+    fn garbage_does_not_panic() {
+        for raw in [&b""[..], b"\x00\x01\x02", b"From: \r\n\r\n", b"Subject: =?UTF-8?B?!!!?=\r\n\r\nx"] {
+            let _ = render(raw);
+        }
+    }
+
+    // ---- choosing the body, inline parts ------------------------------------
+
+    fn outlook_like() -> Vec<u8> {
+        let junk = "คำอธิบาย: ".repeat(88);
+        let html = format!("<html><body><p>Q431 รายงานสรุป W</p><v:shape alt=\"{junk}\"></v:shape><img src=\"cid:image001.png@x\" alt=\"{junk}\"><p>ขอแสดงความนับถือ</p></body></html>");
+        format!("From: a@x.com\r\nSubject: s\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=M\r\n\r\n\
+--M\r\nContent-Type: multipart/related; boundary=R\r\n\r\n\
+--R\r\nContent-Type: multipart/alternative; boundary=A\r\n\r\n\
+--A\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nQ431 รายงานสรุป W\r\n{junk}\r\nขอแสดงความนับถือ\r\n\
+--A\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}\r\n\
+--A--\r\n\
+--R\r\nContent-Type: image/png; name=\"image001.png\"\r\nContent-ID: <image001.png@x>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n\
+--R\r\nContent-Type: image/jpeg; name=\"image002.jpg\"\r\nContent-ID: <image002.jpg@x>\r\nContent-Disposition: inline; filename=\"image002.jpg\"\r\nContent-Transfer-Encoding: base64\r\n\r\n/9j/4AAQ\r\n\
+--R--\r\n\
+--M\r\nContent-Type: application/vnd.ms-excel; name=\"งาน.xlsx\"\r\nContent-Disposition: attachment; filename=\"งาน.xlsx\"\r\nContent-Transfer-Encoding: base64\r\n\r\nSGVsbG8=\r\n\
+--M--\r\n").into_bytes()
+    }
+
+    #[test]
+    fn junk_plain_alternative_is_replaced_by_the_html_text_and_inline_images_are_not_attachments() {
+        let r = render(&outlook_like()).unwrap();
+        assert_eq!(r.body, "Q431 รายงานสรุป W\n\nขอแสดงความนับถือ", "{:?}", r.body);
+        assert!(!r.body.contains("คำอธิบาย"));
+        assert_eq!(r.attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["งาน.xlsx"], "only the real attachment is listed");
+        assert_eq!(r.inline_parts, 2);
+    }
+
+    #[test]
+    fn healthy_plain_text_is_kept_even_when_html_exists() {
+        let raw = b"From: a@x.com\r\nSubject: s\r\nContent-Type: multipart/alternative; boundary=A\r\n\r\n--A\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello Bob,\r\n\r\nThe plain version has the exact wording the sender wrote, including a long enough body to not be mistaken for a stub message.\r\n--A\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Hello Bob,</p><p>The HTML version says it differently and also contains a lot more words than the plain one so the length rule cannot be what keeps this test passing at all.</p>\r\n--A--\r\n";
+        let r = render(raw).unwrap();
+        assert!(r.body.contains("exact wording the sender wrote") && !r.body.contains("HTML version"), "{:?}", r.body);
+    }
+
+    #[test]
+    fn stub_plain_text_next_to_a_real_html_body_uses_the_html() {
+        let raw = b"From: a@x.com\r\nSubject: s\r\nContent-Type: multipart/alternative; boundary=A\r\n\r\n--A\r\nContent-Type: text/plain\r\n\r\nPlease view this email in a web browser.\r\n--A\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<h1>Weekly report</h1><p>Sales were up this week across every region, with the strongest growth in the northern provinces and in online orders overall.</p><ul><li>North +12%</li><li>South +4%</li></ul>\r\n--A--\r\n";
+        let r = render(raw).unwrap();
+        assert!(r.body.starts_with("Weekly report\n\nSales were up") && r.body.contains("• North +12%\n• South +4%"), "{:?}", r.body);
+    }
+
+    #[test]
+    fn html_only_and_plain_only_still_work_and_junk_without_an_alternative_is_kept() {
+        let html_only = render(b"From: a@x.com\r\nSubject: s\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>\xe0\xb8\xaa\xe0\xb8\xa7\xe0\xb8\xb1\xe0\xb8\xaa\xe0\xb8\x94\xe0\xb8\xb5 <b>world</b></p>").unwrap();
+        assert_eq!(html_only.body, "สวัสดี world");
+        let plain_only = render(b"From: a@x.com\r\nSubject: s\r\n\r\njust text\r\n").unwrap();
+        assert_eq!(plain_only.body.trim(), "just text");
+        let repetitive = "ha ".repeat(40);
+        let only_junk = render(format!("From: a@x.com\r\nSubject: s\r\n\r\n{repetitive}\r\n").as_bytes()).unwrap();
+        assert!(only_junk.body.contains("ha ha"), "with nothing better available the text is shown, not dropped");
+    }
+
+    #[test]
+    fn degenerate_detection_is_not_triggered_by_normal_prose_or_short_text() {
+        assert!(!looks_degenerate("the quick brown fox jumps over the lazy dog and then the dog sleeps while the fox runs far away"));
+        assert!(!looks_degenerate("ha ha ha"), "too short to judge");
+        assert!(looks_degenerate(&"คำอธิบาย: ".repeat(30)));
+        assert!(!looks_degenerate("สวัสดีครับ ขอแจ้งกำหนดการประชุมคณะทำงานผู้จำหน่ายทางไกลผ่านทางวีดีโอคอลครั้งที่ 10 ในวันที่ 18 มกราคม 2567 เวลา 10.30 น."));
+    }
+
+    // ---- Source tab ---------------------------------------------------------
+
+    #[test]
+    fn source_view_shows_the_mime_tree_with_charsets_encodings_ids_and_sizes() {
+        let v = source_view(&outlook_like());
+        let lines: Vec<&str> = v.structure.lines().collect();
+        assert_eq!(lines[0].trim(), "multipart/mixed");
+        assert!(lines[1].starts_with("    multipart/related"), "{lines:?}");
+        assert!(lines[2].starts_with("      multipart/alternative"));
+        assert!(lines[3].starts_with("        text/plain; charset=utf-8") && lines[3].contains(" bytes"));
+        assert!(lines[4].starts_with("        text/html; charset=utf-8"));
+        assert!(lines[5].contains("image/png") && lines[5].contains("base64") && lines[5].contains("cid=<image001.png@x>"), "{}", lines[5]);
+        assert!(lines.iter().any(|l| l.contains("attachment") && l.contains("name=\"งาน.xlsx\"")), "{lines:?}");
+        assert!(v.raw.starts_with("From: a@x.com\nSubject: s\n"), "CRs are removed for display: {:?}", &v.raw[..40]);
+        assert!(!v.truncated);
+        assert!(v.text().starts_with("MIME structure\n") && v.text().contains("\n\nSource ("));
+    }
+
+    #[test]
+    fn source_view_caps_huge_messages_but_keeps_the_structure_complete() {
+        let big = "A".repeat(3 * SOURCE_CAP);
+        let raw = format!("From: a@x.com\r\nSubject: big\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B\r\nContent-Type: application/octet-stream; name=\"x.bin\"\r\nContent-Disposition: attachment\r\n\r\n{big}\r\n--B--\r\n");
+        let v = source_view(raw.as_bytes());
+        assert!(v.truncated && v.raw.len() <= SOURCE_CAP && v.total_bytes == raw.len());
+        assert!(v.structure.contains("x.bin"), "the structure outline is never truncated");
+        assert!(v.text().contains("[showing the first 1024 KB of 3073 KB]"), "{}", &v.text()[v.text().len() - 60..]);
+    }
+
+    #[test]
+    fn source_view_survives_garbage_and_8bit_data() {
+        for raw in [&b""[..], b"\x00\xff\xfe", b"not a message at all", &[0xE0, 0xB8, 0xAA, b'\n', 0xFF][..], b"From: a@b.c\r\n\r\n\x80\x81"] {
+            let v = source_view(raw);
+            assert!(!v.structure.is_empty());
+            let _ = v.text();
+        }
+    }
+
+    // ---- rich body and embedded images ------------------------------------------
+
+    #[test]
+    fn rich_body_uses_the_html_for_the_outlook_message_and_marks_its_embedded_images() {
+        let d = rich_body(&outlook_like());
+        assert_eq!(d.plain(), "Q431 รายงานสรุป W\n\nขอแสดงความนับถือ", "junk plain alternative is not used");
+        assert_eq!(d.images.len(), 1);
+        assert_eq!(d.images[0].src, "cid:image001.png@x");
+    }
+
+    #[test]
+    fn rich_body_falls_back_to_plain_text_as_one_style() {
+        let d = rich_body(b"From: a@x.com\r\nSubject: s\r\n\r\nhello\r\nworld\r\n");
+        assert_eq!(d.text, "hello\nworld", "line endings are normalised");
+        assert_eq!(d.runs.len(), 1);
+        assert_eq!(rich_body(b"").text, "");
+    }
+
+    fn with_png(cid_header: &str, ctype: &str, payload: &[u8]) -> Vec<u8> {
+        let b64 = {
+            const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut o = String::new();
+            for c in payload.chunks(3) {
+                let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+                for k in 0..4 { o.push(if k <= c.len() { T[(n >> (18 - 6 * k) & 63) as usize] as char } else { '=' }); }
+            }
+            o
+        };
+        format!("From: a@x.com\r\nSubject: s\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=R\r\n\r\n--R\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:pic@x\">\r\n--R\r\nContent-Type: {ctype}\r\n{cid_header}Content-Transfer-Encoding: base64\r\n\r\n{b64}\r\n--R--\r\n").into_bytes()
+    }
+
+    #[test]
+    fn inline_image_returns_only_real_small_png_jpeg_gif_with_matching_bytes() {
+        let png = [&b"\x89PNG\r\n\x1a\n"[..], &[0u8; 64][..]].concat();
+        let ok = with_png("Content-ID: <pic@x>\r\n", "image/png", &png);
+        let (mime, data) = inline_image(&ok, "cid:pic@x").unwrap();
+        assert_eq!((mime.as_str(), data), ("image/png", png.clone()));
+        assert!(inline_image(&ok, "pic@x").is_some() && inline_image(&ok, "<pic@x>").is_some(), "cid: prefix and brackets are optional");
+        assert!(inline_image(&ok, "other@x").is_none(), "unknown id");
+        // label says PNG but the bytes are not: refused
+        assert!(inline_image(&with_png("Content-ID: <pic@x>\r\n", "image/png", b"not really a png file at all"), "pic@x").is_none());
+        // types we do not decode
+        for t in ["image/tiff", "image/svg+xml", "image/bmp", "application/pdf", "image/heic"] {
+            assert!(inline_image(&with_png("Content-ID: <pic@x>\r\n", t, &png), "pic@x").is_none(), "{t}");
+        }
+        let jpg = [&[0xFF, 0xD8, 0xFF, 0xE0][..], &[0u8; 32][..]].concat();
+        assert!(inline_image(&with_png("Content-ID: <pic@x>\r\n", "image/jpeg", &jpg), "pic@x").is_some());
+        let big = [&b"\x89PNG\r\n\x1a\n"[..], &vec![0u8; IMAGE_CAP][..]].concat();
+        assert!(inline_image(&with_png("Content-ID: <pic@x>\r\n", "image/png", &big), "pic@x").is_none(), "over the size cap");
+    }
+
+    #[test]
+    fn the_reading_pane_subject_is_decoded_robustly() {
+        let thai = "รายงานประจำวัน";
+        let b = thai.as_bytes();
+        let enc = |d: &[u8]| { const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; let mut o = String::new(); for c in d.chunks(3) { let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32; for k in 0..4 { o.push(if k <= c.len() { T[(n >> (18 - 6 * k) & 63) as usize] as char } else { '=' }); } } o };
+        let raw = format!("From: a@x.com\r\nSubject: =?UTF-8?B?{}?=\r\n =?UTF-8?B?{}?=\r\n\r\nbody\r\n", enc(&b[..11]), enc(&b[11..]));
+        assert_eq!(render(raw.as_bytes()).unwrap().subject, thai);
+    }
+
+    #[test]
+    fn a_data_table_in_the_html_beats_the_senders_flattened_plain_text() {
+        let table = "<table border=1><tr><th>Item</th><th>Count</th><th>Premium</th><th>Tax</th><th>Total</th></tr><tr><td>A</td><td>40</td><td>28,435.03</td><td>2,100.00</td><td>30,535.03</td></tr><tr><td>B</td><td>68</td><td>44,196.35</td><td>0.00</td><td>44,196.35</td></tr></table>";
+        let raw = format!("From: a@x.com\r\nSubject: s\r\nContent-Type: multipart/alternative; boundary=A\r\n\r\n--A\r\nContent-Type: text/plain\r\n\r\nDear team, details below.\r\n Item\r\n Count\r\n Premium\r\n Tax\r\n Total\r\n A 40 28,435.03 2,100.00 30,535.03\r\n B 68 44,196.35 0.00 44,196.35\r\n--A\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Dear team, details below.</p>{table}\r\n--A--\r\n");
+        let r = render(raw.as_bytes()).unwrap();
+        assert!(r.body.contains("Item: A\nCount: 40\nPremium: 28,435.03") && r.body.contains("Item: B\nCount: 68"), "{}", r.body);
+        // without a data table the sender's own plain text is still preferred
+        let plain_only_diff = format!("From: a@x.com\r\nSubject: s\r\nContent-Type: multipart/alternative; boundary=A\r\n\r\n--A\r\nContent-Type: text/plain\r\n\r\nHello Bob, this is the plain version written by a person with enough words to not be a stub at all, really.\r\n--A\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Hello Bob, this is the HTML version which differs a little and has plenty of words too, so length is not the reason.</p>\r\n--A--\r\n");
+        assert!(render(plain_only_diff.as_bytes()).unwrap().body.contains("plain version written by a person"));
+        assert_eq!(choose_body_with_tables("a long plain text with several words in it here", "x", true), "a long plain text with several words in it here", "a tiny HTML text does not win just because it has a table");
+    }
+}

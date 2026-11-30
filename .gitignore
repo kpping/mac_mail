@@ -1,0 +1,10 @@
+target/
+.env
+.env~
+*.db
+*.db-wal
+*.db-shm
+accounts.discovered.conf
+.#*
+#*#
+*~
