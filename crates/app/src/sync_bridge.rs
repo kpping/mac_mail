@@ -62,7 +62,7 @@ pub fn mark_seen(dir: String, ids: Vec<i64>, seen: bool, then: impl FnOnce(&Cont
 /// (`flush_flags`). `then` runs on the window thread when the store has it (the sidebar counts follow).
 pub fn mark(dir: String, ids: Vec<i64>, m: mail_core::Mark, then: impl FnOnce(&Controller, Result<(), String>) + Send + 'static) {
     MARKS_RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    std::thread::spawn(move || {
+    mark_queue(Box::new(move || {
         let r: Result<Vec<String>, String> = (|| {
             let st = Store::open(&dir).map_err(|e| e.to_string())?;
             let mut accounts = Vec::new();
@@ -75,7 +75,19 @@ pub fn mark(dir: String, ids: Vec<i64>, m: mail_core::Mark, then: impl FnOnce(&C
         MARKS_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         if let Ok(accounts) = r { for a in accounts { flush_flags(&a); } }
         on_main(move |c| then(c, ok));
+    }));
+}
+
+/// Flag changes are written one after the other, in the order the user made them: two quick marks on one message (flag, unflag) must
+/// not race on separate threads, or the one that finishes last wins whatever the order was.
+fn mark_queue(job: Box<dyn FnOnce() + Send>) {
+    static TX: std::sync::OnceLock<Mutex<mpsc::Sender<Box<dyn FnOnce() + Send>>>> = std::sync::OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        std::thread::Builder::new().name("marks".into()).spawn(move || { while let Ok(j) = rx.recv() { j(); } }).expect("marks thread");
+        Mutex::new(tx)
     });
+    let _ = tx.lock().unwrap().send(job);
 }
 
 /// Flag changes whose store write has not finished yet (self-tests wait for 0 instead of sleeping).

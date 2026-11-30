@@ -168,12 +168,82 @@ pub fn choose_body_with_tables(plain: &str, html_text: &str, html_has_data_table
 /// (Outlook writes every table cell as its own paragraph, with a blank line between).
 pub fn choose_body_full(plain: &str, html_text: &str, html_has_data_table: bool, html_has_table: bool) -> String {
     let (p, h) = (plain.trim(), html_text.trim());
-    if h.is_empty() { return p.to_string(); }
+    if h.is_empty() { return if plain_is_markup(p) { crate::html_text::html_to_text(p).trim().to_string() } else { expand_inline_html(p) }; }
     if p.is_empty() { return h.to_string(); }
+    // The sender put HTML source, or an unfilled template, in the plain-text slot: what it shows is not text. Use the HTML's text
+    // (or, with no HTML part, the HTML source read as HTML).
+    if plain_is_markup(p) || plain_is_broken_template(p) { return h.to_string(); }
     let stub = p.chars().count() < 120 && h.chars().count() > p.chars().count() * 4;
     let table_wins = html_has_data_table && h.chars().count() * 2 >= p.chars().count();
     let shredded = html_has_table && cell_per_paragraph(p) && h.chars().count() * 2 >= p.chars().count() && html_covers(p, h);
-    if looks_degenerate(p) || stub || table_wins || shredded || rewrapped(p, h) { h.to_string() } else { plain.to_string() }
+    if looks_degenerate(p) || stub || table_wins || shredded || rewrapped(p, h) { h.to_string() } else { expand_inline_html(plain) }
+}
+
+const HTML_TAGS: [&str; 40] = ["html", "head", "body", "div", "span", "p", "br", "hr", "table", "tbody", "thead", "tr", "td", "th", "a", "b", "i", "u", "em", "strong", "font",
+    "img", "ul", "ol", "li", "h1", "h2", "h3", "h4", "h5", "h6", "center", "style", "script", "meta", "title", "link", "section", "blockquote", "pre"];
+
+/// If an HTML tag (or comment) starts at byte `i`, the byte after it.
+fn tag_end(s: &[u8], i: usize) -> Option<usize> {
+    if s.get(i) != Some(&b'<') { return None; }
+    if s[i..].starts_with(b"<!--") { return s[i..].windows(3).position(|w| w == b"-->").map(|e| i + e + 3); }
+    if s[i..].len() > 9 && s[i..i + 9].eq_ignore_ascii_case(b"<!doctype") { return s[i..].iter().position(|c| *c == b'>').map(|e| i + e + 1); }
+    let mut j = i + 1;
+    if s.get(j) == Some(&b'/') { j += 1; }
+    let start = j;
+    while j < s.len() && s[j].is_ascii_alphanumeric() { j += 1; }
+    let name = std::str::from_utf8(&s[start..j]).ok()?.to_ascii_lowercase();
+    if name.is_empty() || !HTML_TAGS.contains(&name.as_str()) { return None; }
+    // a tag name is followed by space, `/` or `>` (`<a@b.example>` is an address, `<p.` is not a tag)
+    if !matches!(s.get(j), Some(b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>')) { return None; }
+    s[j..].iter().take(4000).position(|c| *c == b'>').map(|e| j + e + 1)
+}
+
+/// (number of HTML tags, bytes they take) in the text.
+fn count_tags(t: &str) -> (usize, usize) {
+    let b = t.as_bytes();
+    let (mut n, mut bytes, mut i) = (0, 0, 0);
+    while i < b.len() {
+        if b[i] == b'<' { if let Some(e) = tag_end(b, i) { n += 1; bytes += e - i; i = e; continue; } }
+        i += 1;
+    }
+    (n, bytes)
+}
+
+/// The whole plain part is HTML source (a sender that put its HTML where the text belongs): it OPENS like an HTML document and holds a
+/// good number of tags. Text with a snippet or a pasted block in it is not this (see `expand_inline_html`).
+pub fn plain_is_markup(p: &str) -> bool {
+    let head: String = p.trim_start().chars().take(12).collect::<String>().to_ascii_lowercase();
+    let opens = ["<!--", "<!doctype", "<html", "<table", "<div", "<body", "<center", "<style", "<head", "<meta", "<p ", "<p>", "<span", "<font"].iter().any(|o| head.starts_with(o));
+    opens && count_tags(p).0 >= 10
+}
+
+/// An unfilled template in the plain part: placeholders like `${name}` or `{{name}}`, literal entities (`&#8202;`, `&nbsp;`), and the
+/// lines pushed far to the right by padding (a centred email layout written out as text). All of it together; any one alone is ordinary.
+pub fn plain_is_broken_template(p: &str) -> bool {
+    let lines: Vec<&str> = p.lines().filter(|l| !l.trim().is_empty()).collect();
+    let indented = lines.iter().filter(|l| l.chars().take_while(|c| c.is_whitespace()).count() >= 40).count();
+    let heavy_indent = indented >= 5 && indented * 2 >= lines.len();
+    let placeholder = p.contains("${") || p.contains("{{");
+    let entities = p.matches("&nbsp;").count() + p.matches("&#").count();
+    heavy_indent && (placeholder || entities >= 3)
+}
+
+/// Long lines that are HTML source inside text that is otherwise fine (a survey table pasted into the plain part) are turned into text;
+/// everything else is kept exactly. Short HTML lines (someone quoting a snippet) are left alone.
+pub fn expand_inline_html(p: &str) -> String {
+    if !p.contains('<') { return p.to_string(); }
+    let mut out = String::with_capacity(p.len());
+    let mut changed = false;
+    for line in p.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        if body.len() >= 300 && !body.trim_start().starts_with('>') && count_tags(body).0 >= 8 {
+            let text = crate::html_text::html_to_text(body);
+            let text = text.trim();
+            if !text.is_empty() { out.push_str(text); out.push_str(&line[body.len()..]); changed = true; continue; }
+        }
+        out.push_str(line);
+    }
+    if changed { out } else { p.to_string() }
 }
 
 /// The plain part says exactly what the HTML says (ignoring whitespace and ASCII punctuation) in the same paragraphs, but breaks
@@ -327,6 +397,60 @@ pub fn render(raw: &[u8]) -> Option<Rendered> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A multipart/alternative message with these two parts.
+    fn alt(plain: &str, html: &str) -> Vec<u8> {
+        format!("From: a@x.example\r\nTo: b@x.example\r\nSubject: t\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{plain}\r\n--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}\r\n--b--\r\n").into_bytes()
+    }
+
+    #[test]
+    fn html_source_in_the_plain_slot_shows_the_text_of_the_html_part() {
+        // the sender's plain part is its HTML, comments and padding included
+        let html = "<html><body><div><p>Your order has shipped</p><p>Thank you</p></div></body></html>";
+        let junk = format!("<!-- Hidden Preheader : BEGIN -->\n<div style=\"display:none\">{}</div>\n<!-- HEADER BANNER : BEGIN -->\n{}", "&nbsp;&zwnj;".repeat(40), (0..12).map(|i| format!("<table width=\"600\"><tr><td style=\"color:#333\">cell {i}</td></tr></table>")).collect::<Vec<_>>().join("\n"));
+        let r = render(&alt(&junk, html)).unwrap();
+        assert!(r.body_from_html && r.body.contains("Your order has shipped") && !r.body.contains("<div") && !r.body.contains("Preheader"), "{}", r.body);
+        // with no HTML part at all, the source is read as HTML
+        let only = format!("From: a@x.example\r\nSubject: t\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{junk}\r\n");
+        let r = render(only.as_bytes()).unwrap();
+        assert!(r.body.contains("cell 3") && !r.body.contains("<td"), "{}", r.body);
+    }
+
+    #[test]
+    fn an_unfilled_template_with_padding_yields_to_the_html_part() {
+        let pad = " ".repeat(160);
+        let plain = format!("{pad}96\n{}(${{logoDestination}})\n{pad}&#8202;\n{pad}Reminder about verification\n{pad}&#8202;\n{pad}Hi Ann, we need to check\n{pad}&#8202;\n{pad}Please visit our help center\n", " ".repeat(480));
+        let html = "<html><body><p>Reminder about verification</p><p>Hi Ann, we need to check</p><p>Please visit our help center</p></body></html>";
+        let r = render(&alt(&plain, html)).unwrap();
+        assert!(r.body_from_html && !r.body.contains("${") && !r.body.contains("&#8202;"), "{}", r.body);
+        assert!(r.body.lines().all(|l| l.len() - l.trim_start().len() < 40), "no padding left: {:?}", r.body);
+    }
+
+    #[test]
+    fn a_survey_table_pasted_into_good_plain_text_becomes_text_and_the_rest_is_kept_as_written() {
+        let table = format!("<table class='q'>{}</table>", (0..14).map(|i| format!("<tr><td style='padding-bottom: {i}px'>Question {i} about topic{i} and service{i} quality{i}</td><td>rate{i} between 1 and 5</td></tr>")).collect::<String>());
+        let plain = format!("Dear Ann,\n\nWe would love to hear from you.\n\n{table}\n\nYours sincerely,\nThe team\n");
+        let html = "<html><body><p>Dear Ann,</p><p>We would love to hear from you.</p><table><tr><td>Question 0</td></tr></table><p>Yours sincerely,</p></body></html>";
+        let r = render(&alt(&plain, html)).unwrap();
+        assert!(r.body.starts_with("Dear Ann,\n\nWe would love to hear from you.") && r.body.contains("Question 13") && !r.body.contains("<td") && !r.body.contains("<table"), "{}", r.body);
+        assert!(r.body.ends_with("Yours sincerely,\nThe team"), "{:?}", r.body);
+    }
+
+    #[test]
+    fn ordinary_plain_text_is_never_touched() {
+        let snippet = "Try this:\n<div class=\"a\"><p>hello</p></div>\n<table><tr><td>x</td></tr></table>\nand ask <ann@x.example> or <mailto:ann@x.example> or <http://x.example/p>.\n";
+        let html = "<p>Try this: <div>hello</div> and ask ann or ann or http://x.example/p.</p><p>x</p>";
+        for plain in [snippet.to_string(),
+                      format!("{}Shell: echo ${{HOME}} and {{{{name}}}} appear in code\n    indented code line\n", "Intro line\n"),
+                      format!("{}\n{}\n", " ".repeat(60) + "CENTRED BANNER", " ".repeat(60) + "second centred line"),
+                      "A short note.\nSecond line.\n".to_string()] {
+            let r = render(&alt(&plain, html)).unwrap();
+            assert!(!r.body_from_html || plain.trim().chars().count() < 30, "kept the sender's text: {plain:?} -> {:?}", r.body);
+            assert!(r.body.contains(plain.lines().next().unwrap().trim()), "{:?}", r.body);
+        }
+        assert_eq!(expand_inline_html("short <b>bold</b> line\n"), "short <b>bold</b> line\n");
+        assert!(!plain_is_markup(snippet) && !plain_is_broken_template(snippet));
+    }
 
     #[test]
     fn a_plain_part_wrapped_by_the_sender_client_yields_to_the_html_paragraphs() {

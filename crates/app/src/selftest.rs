@@ -882,6 +882,13 @@ pub fn flag_checks(c: &Controller, check: &mut dyn FnMut(&str, bool, String)) {
     let dot = |c: &Controller, row: usize| !c.cell_text(c.list(), "dot", row).is_empty();
     // two unread messages with a server copy each (flags are kept per server copy), newest in the list
     let (m1, m2) = (inject_receipt(c.store_dir(), 21, "", 0), inject_receipt(c.store_dir(), 22, "", 0));
+    {   // the fixture store lives between runs and the two messages are the same ones each time: back to unmarked
+        let st = Store::open(c.store_dir()).unwrap();
+        for m in [m1, m2] {
+            for (bit, name) in [(mail_core::FLAGGED, "\\Flagged"), (mail_core::JUNK, "$Junk"), (mail_core::SEEN, "\\Seen")] { st.set_flag_bit(m, bit, name, false).unwrap(); }
+            for k in ["$label1", "$notjunk"] { st.set_keyword(m, k, false).unwrap(); }
+        }
+    }
     select(c.sidebar(), 0);
     c.search_field().setStringValue(&NSString::from_str(""));
     c.query_now("");
@@ -932,7 +939,9 @@ pub fn flag_checks(c: &Controller, check: &mut dyn FnMut(&str, bool, String)) {
     select(c.list(), a);
 
     // move and delete: the plan is made from the store, the permanent part waits for a yes, and a test never reaches a server
-    let fresh = |c: &Controller| { stored(); wait(0.3); c.ivars_clear_plan(); }; // earlier actions may still be answering
+    let fresh = |c: &Controller| { stored(); wait(0.3); c.ivars_clear_plan(); if let Some(p) = position_of(c, id) { select(c.list(), p); } }; // a late refresh may have reloaded the list: select the message again // earlier actions may still be answering
+    // a plan that moves something (an earlier, empty answer may still be on its way and arrive first)
+    let waited_moves = |c: &Controller| { for _ in 0..100 { if c.last_plan().is_some_and(|p| !p.moves.is_empty()) { break; } wait(0.05); } c.last_plan() };
     let waited = |c: &Controller| { for _ in 0..100 { if c.last_plan().is_some() { break; } wait(0.05); } c.last_plan() };
     stored();
     let places = |id: i64| st.remote_copies(id).unwrap().into_iter().map(|c| (c.0, c.1, c.2)).collect::<Vec<_>>();
@@ -957,16 +966,16 @@ pub fn flag_checks(c: &Controller, check: &mut dyn FnMut(&str, bool, String)) {
         mail_core::sidebar::ListedFolder::new("Archive", Some("/"), ["\\Archive"]), mail_core::sidebar::ListedFolder::new("Junk", Some("/"), ["\\Junk"])]).unwrap();
     fresh(c);
     c.delete_selected(false);
-    let p = waited(c);
+    let p = waited_moves(c);
     check("delete: with a Trash folder it is a move there, no question", p.as_ref().is_some_and(|p| p.purge_count() == 0 && p.moves.len() == 1 && p.moves[0].to == "Trash" && p.moves[0].uids == [copies_before[0].2]), format!("{p:?}"));
     fresh(c);
     c.archive_selected(false);
-    let p = waited(c);
+    let p = waited_moves(c);
     check("archive: a move to the account's Archive folder", p.as_ref().is_some_and(|p| p.moves.len() == 1 && p.moves[0].to == "Archive"), format!("{p:?}"));
     fresh(c);
     c.toggle_junk(false);
-    let p = waited(c);
-    check("junk: marking junk also plans a move to the account's Junk folder", p.as_ref().is_some_and(|p| p.moves.len() == 1 && p.moves[0].to == "Junk"), format!("{p:?}"));
+    let p = waited_moves(c);
+    check("junk: marking junk also plans a move to the account's Junk folder", p.as_ref().is_some_and(|p| p.moves.len() == 1 && p.moves[0].to == "Junk"), format!("{p:?} row flags {:?} copies {:?} skip {:?} junk folders {:?}", c.row_now(a).map(|r| r.flags), st.remote_copies(id), st.role_skipped("fx", mail_core::sidebar::Role::Junk), st.role_folders().map(|m| m.get(&mail_core::sidebar::Role::Junk).cloned())));
     c.toggle_junk(false); // flag off again (the message is still in the inbox here: nothing to move back)
     wait(0.3);
     stored();
