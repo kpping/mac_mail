@@ -404,31 +404,39 @@ fn collapse_inline(l: &str) -> String {
     out
 }
 
+/// A line that is only a URL, with or without the `<...>` a converter puts round it (an empty link label leaves exactly this).
+fn url_only(l: &str) -> bool {
+    let t = l.trim().trim_start_matches('<').trim_end_matches('>');
+    (t.starts_with("http://") || t.starts_with("https://")) && !t.contains(char::is_whitespace)
+}
+
 /// The light tidy of the Text tab, on the decoded plain text: line endings as `\n`; spaces at the end of every line removed; a single
 /// space of indentation (a leftover of converters) removed; runs of spaces inside a line cut to one; lines holding only invisible padding
 /// characters count as blank; blank lines at the top and bottom removed and any run of them cut to one (never more than two line breaks
-/// in a row). Indentation of two or more spaces, quote markers, tabs and aligned blocks (tables) are the sender's layout and stay.
+/// in a row), and no blank line between two lines that are only a URL (a converter's artifact: the list of links stays one block). Indentation of two or more spaces, quote markers, tabs and aligned blocks (tables) are the sender's layout and stay.
 pub fn tidy_plain(s: &str) -> String {
     // no-break spaces are spaces here: padding made of them is indentation like any other, and a monospace view has no use for the difference
     let s = s.replace("\r\n", "\n").replace('\r', "\n").replace('\u{a0}', " ");
     let lines: Vec<&str> = s.split('\n').map(|l| l.trim_end()).collect();
     let keep = aligned_lines(&lines);
     let mut out = String::with_capacity(s.len());
-    let mut blank = 0usize;
+    let (mut blank, mut prev_url) = (0usize, false);
     for (n, l) in lines.iter().enumerate() {
         if blank_line(l) { blank += 1; continue; }
         let line: String = if keep[n] { (*l).to_string() } else {
             let single = l.starts_with(' ') && !l.starts_with("  ");
             collapse_inline(if single { &l[1..] } else { l })
         };
+        let is_url = url_only(&line);
         if out.is_empty() {
             out.push_str(line.trim_start());
         } else {
             out.push('\n');
-            if blank > 0 { out.push('\n'); }
+            if blank > 0 && !(prev_url && is_url) { out.push('\n'); }
             out.push_str(&line);
         }
         blank = 0;
+        prev_url = is_url;
     }
     out
 }
@@ -555,6 +563,11 @@ mod tests {
         assert_eq!(tidy_plain("1.      one   x\n2.      two\n3.      three"), "1. one x\n2. two\n3. three");
         // padding made only of invisible characters is blank
         assert_eq!(tidy_plain("a\n\u{200c}\u{200b} \u{a0}\n\n\u{34f}\u{ad}\nb"), "a\n\nb");
+        // a blank line between two URL-only lines is an artifact; between a URL and text it separates paragraphs
+        assert_eq!(tidy_plain("Hi\n\n<https://a.example/x>\n\n<https://a.example/y>\nhttps://a.example/z\n\n\n<https://a.example/w>\n\nbye\n\nhttps://a.example/v\n\nmore"),
+            "Hi\n\n<https://a.example/x>\n<https://a.example/y>\nhttps://a.example/z\n<https://a.example/w>\n\nbye\n\nhttps://a.example/v\n\nmore");
+        // a line with a URL and other words is text, not a link line
+        assert_eq!(tidy_plain("<https://a.example/x>\n\nsee https://a.example/y\n\n<https://a.example/z>"), "<https://a.example/x>\n\nsee https://a.example/y\n\n<https://a.example/z>");
         // any script, a multi-byte first character, no panic
         let thai = "ที่  ข้อความ\nที่  ข้อความ\n·  x  y\nที่  ข้อความ";
         assert_eq!(tidy_plain(thai), "ที่ ข้อความ\nที่ ข้อความ\n· x y\nที่ ข้อความ", "prose with double spaces, not a table");

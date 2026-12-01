@@ -15,6 +15,7 @@ fn tidy_v1(s: &str) -> String {
     out
 }
 fn core_chars(s: &str) -> String { s.chars().filter(|c| !c.is_whitespace() && !matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}' | '\u{034f}' | '\u{00ad}')).collect() }
+fn url_only(l: &str) -> bool { let t = l.trim().trim_start_matches('<').trim_end_matches('>'); (t.starts_with("http://") || t.starts_with("https://")) && !t.contains(char::is_whitespace) }
 fn red(l: &str) -> String { l.chars().take(64).map(|c| if c.is_ascii_digit() { '#' } else if c.is_alphabetic() { 'x' } else { c }).collect() }
 
 fn main() {
@@ -42,6 +43,8 @@ fn main() {
                             if changed > 0 { c[2] += 1; }
                             if ex.len() < 6 && id % 13 == 0 { if let Some((a, b)) = ol.iter().zip(&nl).find(|(a, b)| a != b) { ex.push((id, red(a), red(b))); } }
                         }
+                        if core_chars(&text) != core_chars(&new) { c[3] += 1; } // against the original text, not only the older tidy
+                        { let l: Vec<&str> = new.lines().collect(); if (1..l.len().saturating_sub(1)).any(|i| l[i].trim().is_empty() && url_only(l[i - 1]) && url_only(l[i + 1])) { c[3] += 1; } } // a blank line left between two URL-only lines counts as a failure
                         let again = tidy_plain(&new);
                         if again != new { c[5] += 1; if ex.len() < 12 { if let Some((a, b)) = new.lines().zip(again.lines()).find(|(a, b)| a != b) { ex.push((-id, red(a), red(b))); } } }
                     }
