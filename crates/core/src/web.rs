@@ -361,6 +361,23 @@ fn normalized_url(v: &str) -> String {
     decode_entities(v).chars().filter(|c| !c.is_control() && !c.is_whitespace() && *c != '\u{200B}' && *c != '\u{FEFF}').collect()
 }
 
+/// What a blocked remote picture in `background:` becomes: a flat gray image, so the box the sender sized (a photo grid cell, a hero
+/// banner) shows the same gray block a blocked `<img>` does, and the sender's `no-repeat center / cover` still applies. Local, no request.
+const BLOCKED_BACKGROUND: &str = "linear-gradient(#f2f2f2,#f2f2f2)";
+
+/// Is the declaration being written a `background:` shorthand with no colour of its own? Then the picture was all it painted and the gray
+/// stands in for it. With a colour (`url(x) #c2410c`) the sender's colour is the fallback and must show, so the picture is just dropped.
+/// `before` is the output so far, `after` the input after the url.
+fn bare_background_shorthand(before: &str, after: &str) -> bool {
+    let start = before.rfind([';', '{']).map(|i| i + 1).unwrap_or(0);
+    let head = &before[start..];
+    let Some((name, value)) = head.split_once(':') else { return false };
+    if !name.trim().eq_ignore_ascii_case("background") { return false; }
+    let tail = &after[..after.find([';', '}']).unwrap_or(after.len())];
+    let rest = format!("{value}{tail}").to_ascii_lowercase();
+    !(rest.contains('#') || rest.contains("rgb") || rest.contains("hsl") || rest.contains("transparent"))
+}
+
 /// Remove network references and script hooks from CSS text.
 pub fn clean_css(css: &str) -> String {
     let mut s = css.to_string();
@@ -381,7 +398,9 @@ pub fn clean_css(css: &str) -> String {
             if rest_l.starts_with("url(") {
                 let end = s[i..].find(')').map(|e| i + e + 1).unwrap_or(s.len());
                 let inner = normalized_url(&s[i + 4..end.saturating_sub(1).max(i + 4)]).trim_matches(['"', '\'']).to_ascii_lowercase();
-                if inner.starts_with("data:image/") && !inner.contains("svg") { out.push_str(&s[i..end]); } else { out.push_str("none"); }
+                if inner.starts_with("data:image/") && !inner.contains("svg") { out.push_str(&s[i..end]); }
+                else if bare_background_shorthand(&out, &s[end..]) { out.push_str(BLOCKED_BACKGROUND); }
+                else { out.push_str("none"); }
                 i = end;
                 continue;
             }
@@ -902,7 +921,17 @@ mod tests {
     fn css_cleaning_keeps_ordinary_rules() {
         assert_eq!(clean_css("p{color:red;margin:0 auto} td{padding:4px}"), "p{color:red;margin:0 auto} td{padding:4px}");
         assert_eq!(clean_css("a{background:url(data:image/png;base64,AAAA)}"), "a{background:url(data:image/png;base64,AAAA)}");
-        assert!(clean_css("a{background:url(http://x.y/z)}").contains("none"));
+        assert!(clean_css("a{background-image:url(http://x.y/z)}").contains("none"));
+        // a blocked picture in the `background:` shorthand paints the gray stand-in (the box keeps the sender's size); the address is gone
+        let g = clean_css("div{width:130px;height:162px;background:url(https://cdn.example/p.jpg) no-repeat center / cover;margin:1px}");
+        assert_eq!(g, "div{width:130px;height:162px;background:linear-gradient(#f2f2f2,#f2f2f2) no-repeat center / cover;margin:1px}");
+        assert!(!g.contains("cdn.example"));
+        // with a colour of its own the sender's colour stays the fallback: the picture is dropped, no gray over it
+        for c in ["a{background:url(http://x.y/z) #c2410c}", "a{background:#c2410c url(http://x.y/z) no-repeat}", "a{background:url(http://x.y/z),rgb(1,2,3)}"] {
+            let o = clean_css(c); assert!(o.contains("none") && !o.contains("linear-gradient") && !o.contains("x.y"), "{c} -> {o}");
+        }
+        // a local picture is untouched
+        assert!(clean_css("a{background:url(data:image/png;base64,AAAA)}").contains("data:image/png"));
         assert!(!clean_css("@import url(x.css); p{color:red}").contains("import"));
     }
 
