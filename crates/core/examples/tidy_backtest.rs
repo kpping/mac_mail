@@ -23,17 +23,19 @@ fn main() {
     let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let max = mail_core::Store::open(&dir).unwrap().max_id().unwrap();
     // 0 plain messages, 1 changed, 2 changed by more than blank lines/ends (a line differs), 3 a non-space character differs (must be 0), 4 lines changed, 5 not idempotent (must be 0)
-    let r: Vec<([u64; 6], Vec<(i64, String, String)>)> = std::thread::scope(|sc| {
+    let r: Vec<([u64; 8], Vec<(i64, String, String)>)> = std::thread::scope(|sc| {
         (0..n).map(|t| { let dir = dir.clone(); sc.spawn(move || {
             let st = mail_core::Store::open(&dir).unwrap();
-            let (mut c, mut ex) = ([0u64; 6], Vec::new());
+            let (mut c, mut ex) = ([0u64; 8], Vec::new());
             let mut id = 1 + t as i64;
             while id <= max {
                 if let Ok(raw) = st.raw(id) { if let Some(m) = MessageParser::default().parse(&raw) {
                     let text: String = m.text_body.iter().filter_map(|&i| match &m.parts[i as usize].body { PartType::Text(x) => Some(x.to_string()), _ => None }).collect::<Vec<_>>().join("\n");
                     if !text.trim().is_empty() {
                         c[0] += 1;
-                        let (old, new) = (tidy_v1(&text.replace('\u{a0}', " ")), tidy_plain(&text)); // a no-break space and a space look the same: not a change
+                        let (old, new) = (tidy_v1(&text.replace('\u{a0}', " ")), tidy_plain(&text));
+                        let indented = |t: &str| t.lines().filter(|l| l.starts_with("  ") && !l.trim_start().starts_with('>')).count() as u64;
+                        c[6] += indented(&old); c[7] += indented(&new); // a no-break space and a space look the same: not a change
                         if old != new {
                             c[1] += 1;
                             if core_chars(&old) != core_chars(&new) { c[3] += 1; }
@@ -55,7 +57,7 @@ fn main() {
         }) }).collect::<Vec<_>>().into_iter().map(|h| h.join().unwrap()).collect()
     });
     let s = |i: usize| r.iter().map(|x| x.0[i]).sum::<u64>();
-    println!("plain messages {} | changed by the new rules {} | a line changed {} ({} lines) | a non-space character differs {} | not idempotent {}", s(0), s(1), s(2), s(4), s(3), s(5));
+    println!("lines indented by 2+ spaces (unquoted): before {} after {} | plain messages {} | changed by the new rules {} | a line changed {} ({} lines) | a non-space character differs {} | not idempotent {}", s(6), s(7), s(0), s(1), s(2), s(4), s(3), s(5));
     for (id, a, b) in r.iter().flat_map(|x| x.1.iter()).filter(|e| e.0 > 0).take(5) { println!("-- id {id}\n   before |{a}\n   after  |{b}"); }
     for (id, a, b) in r.iter().flat_map(|x| x.1.iter()).filter(|e| e.0 < 0).take(5) { println!("-- NOT IDEMPOTENT id {}\n   pass 1 |{a}\n   pass 2 |{b}", -id); }
 }
