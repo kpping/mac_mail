@@ -343,22 +343,90 @@ fn addrs(a: Option<&Address<'_>>) -> String {
         .join(", ")
 }
 
-/// The light tidy of the Text tab: line endings as `\n`, spaces at the end of every line and blank lines at the top and bottom removed, the
-/// start of the first line trimmed, and any run of blank lines cut to one (so never more than two line breaks in a row). A line's left
-/// side is left alone: indentation is the sender's layout (signatures, ASCII tables, `>` quote marks).
+/// Characters that draw nothing and that senders use as padding (preheaders of newsletters): a line made only of them is a blank line.
+fn invisible(c: char) -> bool { matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}' | '\u{034f}' | '\u{00ad}') }
+
+fn blank_line(l: &str) -> bool { l.chars().all(|c| c.is_whitespace() || invisible(c)) }
+
+/// The part of a line that is never touched: its indentation and quote markers (`> > ` and the gap after the last `>`).
+fn line_prefix_len(l: &str) -> usize {
+    let b = l.as_bytes();
+    let skip_ws = |mut i: usize| { while i < b.len() && (b[i] == b' ' || b[i] == b'\t') { i += 1; } i };
+    let mut i = skip_ws(0);
+    while i < b.len() && b[i] == b'>' { i = skip_ws(i + 1); }
+    i
+}
+
+/// Character columns where a field starts after a gap of 2+ spaces, in an unquoted line (the indentation does not count).
+fn field_starts(l: &str) -> Vec<usize> {
+    if l.trim_start().starts_with('>') { return vec![]; }
+    let chars: Vec<char> = l.chars().collect();
+    let lead = chars.iter().take_while(|c| **c == ' ' || **c == '\t').count();
+    let (mut out, mut gap) = (vec![], 0usize);
+    for (i, c) in chars.iter().enumerate().skip(lead) { if *c == ' ' { gap += 1; } else { if gap >= 2 { out.push(i); } gap = 0; } }
+    out
+}
+
+/// A list marker at the start of a line: `1.`, `2)`, `-`, `*`, `•`.
+fn starts_with_marker(l: &str) -> bool {
+    let t = l.trim_start();
+    let first: Vec<char> = t.split("  ").next().unwrap_or("").chars().collect(); // characters, never bytes: the line may be any script
+    matches!(first.as_slice(), ['-'] | ['*'] | ['•'] | ['–']) || (first.len() >= 2 && first.len() <= 4 && first[..first.len() - 1].iter().all(|c| c.is_ascii_digit()) && matches!(first.last(), Some('.' | ')')))
+}
+
+/// Which lines are part of an aligned block (3+ consecutive lines whose fields start at one column: a table, not prose): their spacing is
+/// left exactly as sent. Numbered and bulleted lists (hanging indent after the marker) are not tables.
+fn aligned_lines(lines: &[&str]) -> Vec<bool> {
+    let starts: Vec<Vec<usize>> = lines.iter().map(|l| field_starts(l)).collect();
+    let mut keep = vec![false; lines.len()];
+    let mut i = 0;
+    while i + 2 < lines.len() {
+        if let Some(&col) = starts[i].iter().find(|c| starts[i + 1].contains(c) && starts[i + 2].contains(c)) {
+            let mut j = i + 3;
+            while j < lines.len() && starts[j].contains(&col) { j += 1; }
+            if !(i..j).all(|k| starts_with_marker(lines[k])) { for k in i..j { keep[k] = true; } }
+            i = j;
+        } else { i += 1; }
+    }
+    keep
+}
+
+/// Runs of spaces and no-break spaces after the line's prefix become one space (tabs and other spaces are left alone).
+fn collapse_inline(l: &str) -> String {
+    let cut = line_prefix_len(l);
+    let (prefix, rest) = l.split_at(cut);
+    let mut out = String::with_capacity(l.len());
+    out.push_str(prefix);
+    let mut run = false;
+    for c in rest.chars() {
+        if c == ' ' || c == '\u{a0}' { if !run { out.push(' '); run = true; } } else { out.push(c); run = false; }
+    }
+    out
+}
+
+/// The light tidy of the Text tab, on the decoded plain text: line endings as `\n`; spaces at the end of every line removed; a single
+/// space of indentation (a leftover of converters) removed; runs of spaces inside a line cut to one; lines holding only invisible padding
+/// characters count as blank; blank lines at the top and bottom removed and any run of them cut to one (never more than two line breaks
+/// in a row). Indentation of two or more spaces, quote markers, tabs and aligned blocks (tables) are the sender's layout and stay.
 pub fn tidy_plain(s: &str) -> String {
-    let s = s.replace("\r\n", "\n").replace('\r', "\n");
+    // no-break spaces are spaces here: padding made of them is indentation like any other, and a monospace view has no use for the difference
+    let s = s.replace("\r\n", "\n").replace('\r', "\n").replace('\u{a0}', " ");
+    let lines: Vec<&str> = s.split('\n').map(|l| l.trim_end()).collect();
+    let keep = aligned_lines(&lines);
     let mut out = String::with_capacity(s.len());
     let mut blank = 0usize;
-    for line in s.split('\n') {
-        let l = line.trim_end();
-        if l.is_empty() { blank += 1; continue; }
+    for (n, l) in lines.iter().enumerate() {
+        if blank_line(l) { blank += 1; continue; }
+        let line: String = if keep[n] { (*l).to_string() } else {
+            let single = l.starts_with(' ') && !l.starts_with("  ");
+            collapse_inline(if single { &l[1..] } else { l })
+        };
         if out.is_empty() {
-            out.push_str(l.trim_start());
+            out.push_str(line.trim_start());
         } else {
             out.push('\n');
             if blank > 0 { out.push('\n'); }
-            out.push_str(l);
+            out.push_str(&line);
         }
         blank = 0;
     }
@@ -468,8 +536,35 @@ mod tests {
         assert_eq!(tidy_plain("a\r\rb"), "a\n\nb", "a lone CR is a line break");
         assert_eq!(tidy_plain("   \n  top\n    kept\n"), "top\n    kept", "the first line is trimmed, the others keep their indent");
         assert_eq!(tidy_plain(" \n\n \t"), "");
-        assert_eq!(tidy_plain("x \u{a0}\n y"), "x\n y", "a no-break space at the end of a line goes too");
+        assert_eq!(tidy_plain("x \u{a0}\n  y"), "x\n  y", "a no-break space at the end of a line goes too");
         for s in ["", "a", "a\n\nb", "  \n\n"] { assert_eq!(tidy_plain(&tidy_plain(s)), tidy_plain(s), "idempotent: {s:?}"); }
+    }
+
+    #[test]
+    fn tidy_plain_cuts_inline_runs_and_one_space_of_indent_but_not_layout() {
+        // runs inside a line, spaces and no-break spaces; tabs and the wide space stay
+        assert_eq!(tidy_plain("a    b \u{a0} c\td  e\t\tf\u{3000}\u{3000}g"), "a b c\td e\t\tf\u{3000}\u{3000}g");
+        // one space of indentation is a converter's leftover, two or more are layout
+        assert_eq!(tidy_plain("x\n <https://a.example/>\n  kept\n    kept too"), "x\n<https://a.example/>\n  kept\n    kept too");
+        // the indentation and quote markers are never touched, the rest of a quoted line is
+        assert_eq!(tidy_plain("> >      deep   quote   text\n>    indented"), "> >      deep quote text\n>    indented");
+        // an aligned block (a table) keeps its spacing, also a two-column one
+        let table = "Name        Value\nalpha       1\nbeta        22\ngamma       333";
+        assert_eq!(tidy_plain(&format!("Intro  text\n{table}\nafter  it")), format!("Intro text\n{table}\nafter it"));
+        // a numbered list with a hanging indent is not a table
+        assert_eq!(tidy_plain("1.      one   x\n2.      two\n3.      three"), "1. one x\n2. two\n3. three");
+        // padding made only of invisible characters is blank
+        assert_eq!(tidy_plain("a\n\u{200c}\u{200b} \u{a0}\n\n\u{34f}\u{ad}\nb"), "a\n\nb");
+        // any script, a multi-byte first character, no panic
+        let thai = "ที่  ข้อความ\nที่  ข้อความ\n·  x  y\nที่  ข้อความ";
+        assert_eq!(tidy_plain(thai), "ที่ ข้อความ\nที่ ข้อความ\n· x y\nที่ ข้อความ", "prose with double spaces, not a table");
+        // indentation made of no-break spaces is indentation (and the result is stable)
+        assert_eq!(tidy_plain("a\n\u{a0}\u{a0}\u{a0}\u{a0}b  c"), "a\n    b c");
+        let _ = tidy_plain("·\n·\n·\n😀  😀\n😀  😀\n😀  😀\nจำ  จำ");
+        // nothing is lost: only spaces change
+        let t = "Dear  all,\n\n   Please  see   below.\n  Thanks";
+        let words = |x: &str| x.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(words(&tidy_plain(t)), words(t));
     }
 
     #[test]
