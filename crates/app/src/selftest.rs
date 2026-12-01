@@ -394,6 +394,66 @@ pub fn snapshot(c: &Controller, path: &str) {
 }
 
 /// Synthetic mailbox covering every script we care about, for tests that must not touch real mail.
+/// Differential layout fixtures: the same page with remote images (blocked, so the stand-in is drawn) and with real PNGs of known
+/// proportions. Horizontal geometry must agree; heights may not (the stand-in guesses them).
+const DIFF_LAYOUTS: &[(&str, &[&str])] = &[
+    ("slices", &["s0", "n0", "n1", "n2", "n3", "c0", "c1", "t0", "t1", "t2", "x0", "x1", "x2", "x3", "x4", "x5"]),
+    ("bare cells", &["b0", "b1", "b2"]),
+    ("image beside text", &["d0", "d1"]),
+    ("nested tables", &["e0", "e1"]),
+    ("pixel-width cells", &["f0", "f1", "f2"]),
+    ("widths only in style", &["g0", "g1"]),
+    ("inline-block columns", &["h0", "h1", "h2"]),
+    ("icons in a text line", &["i0", "i1"]),
+    ("known limit: image narrower than its cell", &["j0", "j1"]),
+];
+
+/// A valid 1-bit grey PNG of w x h (stored deflate blocks, no compression library).
+fn tiny_png(w: u32, h: u32) -> Vec<u8> {
+    fn crc(d: &[u8]) -> u32 { let mut c = !0u32; for &b in d { c ^= b as u32; for _ in 0..8 { c = if c & 1 != 0 { 0xEDB88320 ^ (c >> 1) } else { c >> 1 }; } } !c }
+    fn chunk(o: &mut Vec<u8>, t: &[u8; 4], d: &[u8]) { o.extend((d.len() as u32).to_be_bytes()); let mut x = t.to_vec(); x.extend(d); o.extend(&x); o.extend(crc(&x).to_be_bytes()); }
+    let row = ((w + 7) / 8) as usize;
+    let mut raw = Vec::new();
+    for _ in 0..h { raw.push(0); raw.extend(std::iter::repeat(0x55).take(row)); }
+    let mut z = vec![0x78, 0x01];
+    let blocks: Vec<&[u8]> = raw.chunks(65535).collect();
+    for (i, b) in blocks.iter().enumerate() { z.push((i + 1 == blocks.len()) as u8); z.extend((b.len() as u16).to_le_bytes()); z.extend((!(b.len() as u16)).to_le_bytes()); z.extend(*b); }
+    let (mut a, mut bb) = (1u32, 0u32); for &x in &raw { a = (a + x as u32) % 65521; bb = (bb + a) % 65521; }
+    z.extend(((bb << 16) | a).to_be_bytes());
+    let mut o = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    let mut ihdr = Vec::new(); ihdr.extend(w.to_be_bytes()); ihdr.extend(h.to_be_bytes()); ihdr.extend([1, 0, 0, 0, 0]);
+    chunk(&mut o, b"IHDR", &ihdr); chunk(&mut o, b"IDAT", &z); chunk(&mut o, b"IEND", &[]);
+    o
+}
+
+/// The page for the differential test. `real`: every image is a real PNG at the design size (as a newsletter ships it), same proportions; otherwise a remote URL.
+fn diff_page(real: bool) -> String {
+    let img = |id: &str, w: f64, ratio: f64, attr_w: bool, style: &str| -> String {
+        let src = if real { format!("data:image/png;base64,{}", b64(&tiny_png((w.ceil() as u32).max(2), ((w.ceil() * ratio).round() as u32).max(1)))) } else { format!("https://cdn.example/{id}.png") };
+        let wa = if attr_w { format!(" width=\"{w}\"") } else { String::new() };
+        format!("<img id=\"{id}\" src=\"{src}\"{wa} height=\"auto\" style=\"{style}\">")
+    };
+    let fill = "display:block;width:100%;height:auto";
+    let mut h = String::new();
+    // slices: a band, 4 x 25%, 2 x 50%, 3 x 33%, 6 x 1/6, every cell filled by its picture (the Bee / Iterable shape)
+    h.push_str(&format!("<table width=\"600\" style=\"width:600px\"><tr><td width=\"100%\">{}</td></tr></table>", img("s0", 600.0, 0.66, true, fill)));
+    h.push_str(&format!("<table width=\"600\" style=\"width:600px\"><tr>{}</tr></table>", (0..4).map(|i| format!("<td width=\"25%\">{}</td>", img(&format!("n{i}"), 150.0, 0.5 + i as f64 * 0.1, true, fill))).collect::<String>()));
+    h.push_str(&format!("<table width=\"600\" style=\"width:600px\"><tr>{}</tr></table>", (0..2).map(|i| format!("<td width=\"50%\">{}</td>", img(&format!("c{i}"), 300.0, 1.2 - i as f64 * 0.4, true, fill))).collect::<String>()));
+    h.push_str(&format!("<table width=\"600\" style=\"width:600px\"><tr>{}</tr></table>", (0..3).map(|i| format!("<td width=\"33.333333333333336%\">{}</td>", img(&format!("t{i}"), 200.0, 0.3 + i as f64 * 0.5, true, fill))).collect::<String>()));
+    h.push_str(&format!("<table width=\"600\" style=\"width:600px\"><tr>{}</tr></table>", (0..6).map(|i| format!("<td width=\"16.666666666666668%\">{}</td>", img(&format!("x{i}"), 100.0, 1.0, true, fill))).collect::<String>()));
+    h.push_str(&format!("<p>bare</p><table width=\"600\"><tr>{}</tr></table>", (0..3).map(|i| format!("<td>{}</td>", img(&format!("b{i}"), 200.0, 0.75, true, ""))).collect::<String>()));
+    h.push_str(&format!("<p>beside text</p><table width=\"600\"><tr><td>{}</td><td id=\"d1\">A column of words that has to wrap over several lines, because it is much longer than the picture next to it, and it must keep the room it needs.</td></tr></table>", img("d0", 150.0, 1.0, true, "")));
+    h.push_str(&format!("<p>nested</p><table width=\"100%\"><tr><td><table width=\"600\"><tr>{}</tr></table></td></tr></table>", (0..2).map(|i| format!("<td width=\"50%\">{}</td>", img(&format!("e{i}"), 300.0, 0.5, true, "width:100%;height:auto"))).collect::<String>()));
+    h.push_str(&format!("<p>pixel cells</p><table width=\"600\"><tr>{}</tr></table>", (0..3).map(|i| format!("<td width=\"200\">{}</td>", img(&format!("f{i}"), 200.0, 0.5, true, "width:100%;height:auto"))).collect::<String>()));
+    h.push_str(&format!("<p>style only</p><table style=\"width:600px\"><tr>{}</tr></table>", (0..2).map(|i| format!("<td style=\"width:50%\">{}</td>", img(&format!("g{i}"), 300.0, 0.4, false, "width:300px;height:auto"))).collect::<String>()));
+    h.push_str(&format!("<p>inline-block</p><div style=\"width:600px\">{}</div>", (0..3).map(|i| format!("<div style=\"display:inline-block;width:200px;vertical-align:top\">{}</div>", img(&format!("h{i}"), 200.0, 0.6, true, "width:100%;height:auto"))).collect::<String>()));
+    h.push_str(&format!("<p>icons <img id=\"i0\" src=\"{}\" width=\"40\" height=\"auto\"> in a line of text <img id=\"i1\" src=\"{}\" width=\"40\" height=\"auto\"> end</p>",
+        if real { format!("data:image/png;base64,{}", b64(&tiny_png(40, 40))) } else { "https://cdn.example/i0.png".into() },
+        if real { format!("data:image/png;base64,{}", b64(&tiny_png(40, 40))) } else { "https://cdn.example/i1.png".into() }));
+    h.push_str(&format!("<p>narrower than cell</p><table width=\"400\"><tr>{}</tr></table>", (0..2).map(|i| format!("<td width=\"50%\">{}</td>", img(&format!("j{i}"), 150.0, 0.5, true, "width:100%;height:auto"))).collect::<String>()));
+    h
+}
+
 pub fn fixture(st: &Store) {
     st.add_account(&mail_core::AccountRow { id: "fx".into(), host: "imap.fixture.invalid".into(), port: 993, username: "me@example.com".into(), ..Default::default() }).unwrap();
     st.set_smtp("fx", &mail_core::SmtpSettings { host: "smtp.fixture.invalid".into(), port: 465, security: "implicit".into(), username: None }, "", "Fixture Me").unwrap();
@@ -416,7 +476,7 @@ pub fn fixture(st: &Store) {
     // plain text with links of every kind (suite `textlinks`)
     st.ingest("From: news@example.com\r\nTo: me@example.com\r\nSubject: Links test\r\nDate: Thu, 04 Jan 2029 10:00:00 +0000\r\nMessage-ID: <links1@x>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello\r\n\r\n<https://www.example.com/long/path/that/hides/things?utm_source=news&id=12345>\r\n\r\nSee https://short.example/a?x=1 and https://bare.example now.\r\nMail mailto:me@example.com?subject=hi or https://paypal.com@evil.example/login?x=1.\r\n".as_bytes(), "INBOX").unwrap();
     st.ingest("From: somchai@example.com\r\nTo: me@example.com\r\nSubject: RE: Order 4471\r\nDate: Sun, 02 Jan 2028 10:00:00 +0000\r\nMessage-ID: <chain1@x>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThanks, I will check and revert tomorrow. ขอบคุณครับ\r\n\r\nBest regards,\r\nSomchai\r\n\r\nFrom: Malee Suksan <malee@example.com>\r\nSent: Tuesday, December 12, 2023 4:17 PM\r\nTo: Somchai\r\nSubject: RE: Order 4471\r\n\r\nPlease confirm the order today. SECRETWORD-OLD\r\n\r\nFrom: Somchai <somchai@example.com>\r\nSent: Monday, December 11, 2023 9:02 AM\r\nSubject: Order 4471\r\n\r\nPlacing the order as discussed.\r\n".as_bytes(), "INBOX").unwrap();
-    st.ingest("From: messy@example.com\r\nTo: me@example.com\r\nSubject: Messy styles test\r\nDate: Mon, 03 Jan 2028 10:00:00 +0000\r\nMessage-ID: <messy1@x>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p id=\"big\" style=\"font-size:30pt;margin:50px;line-height:3\">สวัสดี Big text</p><p>&nbsp;</p><p id=\"small\" style=\"font-size:7pt\">tiny</p><font id=\"f\" size=\"7\" face=\"Papyrus\">fonty</font><br><br><br><br><br><span id=\"red\" style=\"color:#f00\">red end</span>\r\n".as_bytes(), "INBOX").unwrap();
+    st.ingest("From: messy@example.com\r\nTo: me@example.com\r\nSubject: Messy styles test\r\nDate: Mon, 03 Jan 2028 10:00:00 +0000\r\nMessage-ID: <messy1@x>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p id=\"big\" style=\"font-size:30pt;margin:50px;line-height:3\">สวัสดี Big text</p><p>&nbsp;</p><p id=\"small\" style=\"font-size:7pt\">tiny</p><font id=\"f\" size=\"7\" face=\"Papyrus\">fonty</font><br><br><br><br><br><span id=\"red\" style=\"color:#f00\">red end</span><h1 id=\"hh\" style=\"font-size:11px;font-weight:400\">footer line</h1>\r\n".as_bytes(), "INBOX").unwrap();
     {
         let para = "<p>Quarterly report: ขอบคุณครับ <b>bold</b> <a href=\"https://example.com/x\">link</a> 日本語 and more text to make the paragraph longer.</p>";
         let big = format!("From: big@example.com\r\nTo: me@example.com\r\nSubject: Big test\r\nDate: Thu, 30 Dec 2027 10:00:00 +0000\r\nMessage-ID: <big1@x>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{}\r\n", para.repeat(30000));
@@ -429,6 +489,21 @@ pub fn fixture(st: &Store) {
         let raw = format!("From: img@example.com\r\nTo: me@example.com\r\nSubject: Image ratio test\r\nDate: Tue, 28 Dec 2027 10:00:00 +0000\r\nMessage-ID: <imgratio1@x>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=R\r\n\r\n--R\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}\r\n--R\r\nContent-Type: image/png; name=\"pic.png\"\r\nContent-ID: <pic@x>\r\nContent-Transfer-Encoding: base64\r\n\r\n{png}\r\n--R--\r\n");
         st.ingest(raw.as_bytes(), "INBOX").unwrap();
     }
+    // remote images are never fetched; the boxes the sender sized must still occupy that space
+    st.ingest("From: layout@example.com\r\nTo: me@example.com\r\nSubject: Remote layout test\r\nDate: Fri, 10 Dec 2027 10:00:00 +0000\r\nMessage-ID: <remotelay1@x>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Remote layout.</p><img id=\"banner\" src=\"https://cdn.example/banner.png\" width=\"600\" height=\"200\" alt=\"Sale\"><img id=\"logo\" src=\"https://cdn.example/logo.png\" style=\"width:80px;height:40px\" alt=\"Logo\"><img id=\"gap\" src=\"https://t.example/s.gif\" width=\"20\" height=\"40\"><img id=\"bar\" src=\"https://cdn.example/bar.png\" width=\"100%\" height=\"12\" alt=\"rule\"><img id=\"px\" src=\"https://t.example/t.gif\" width=\"1\" height=\"1\">\r\n".as_bytes(), "INBOX").unwrap();
+    // a newsletter skeleton: height left to the picture, columns stated on the cells
+    st.ingest("From: layout@example.com\r\nTo: me@example.com\r\nSubject: Outline test\r\nDate: Sat, 11 Dec 2027 10:00:00 +0000\r\nMessage-ID: <outline1@x>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<table width=\"600\" style=\"width:600px\"><tr><td><img id=\"band\" src=\"https://cdn.example/band.png\" width=\"600\" height=\"auto\" style=\"display:block;width:100%;height:auto\"></td></tr></table><table width=\"600\" style=\"width:600px\"><tr><td width=\"25%\"><img id=\"n1\" src=\"https://cdn.example/n.png\" width=\"150\" height=\"auto\" style=\"display:block;width:100%;height:auto\"></td><td width=\"25%\"><img id=\"n2\" src=\"https://cdn.example/n.png\" width=\"150\" height=\"auto\" style=\"display:block;width:100%;height:auto\"></td><td width=\"25%\"><img id=\"n3\" src=\"https://cdn.example/n.png\" width=\"150\" height=\"auto\" style=\"display:block;width:100%;height:auto\"></td><td width=\"25%\"><img id=\"n4\" src=\"https://cdn.example/n.png\" width=\"150\" height=\"auto\" style=\"display:block;width:100%;height:auto\"></td></tr></table><table width=\"600\" style=\"width:600px\"><tr><td width=\"50%\"><img id=\"c1\" src=\"https://cdn.example/c.png\" width=\"300\" height=\"auto\" style=\"display:block;width:100%;height:auto\"></td><td width=\"50%\"><img id=\"c2\" src=\"https://cdn.example/c.png\" width=\"300\" height=\"auto\" style=\"display:block;width:100%;height:auto\"></td></tr></table>\r\n".as_bytes(), "INBOX").unwrap();
+    // no widths on the cells, an image column beside a text column, and a table inside a table
+    st.ingest("From: layout@example.com\r\nTo: me@example.com\r\nSubject: Outline plain test\r\nDate: Sun, 12 Dec 2027 10:00:00 +0000\r\nMessage-ID: <outline2@x>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<table width=\"600\"><tr><td><img id=\"p1\" src=\"https://cdn.example/a.png\" width=\"200\" height=\"auto\" style=\"display:block;width:100%;height:auto\"></td><td><img id=\"p2\" src=\"https://cdn.example/a.png\" width=\"200\" height=\"auto\" style=\"display:block;width:100%;height:auto\"></td><td><img id=\"p3\" src=\"https://cdn.example/a.png\" width=\"200\" height=\"auto\" style=\"display:block;width:100%;height:auto\"></td></tr></table><table width=\"600\"><tr><td><img id=\"side\" src=\"https://cdn.example/s.png\" width=\"150\" height=\"auto\"></td><td id=\"txt\">TEXTCOLUMN a paragraph of words that wraps across several lines because this column must keep the room it needs and not be squeezed into an equal share by the image beside it.</td></tr></table><table width=\"100%\"><tr><td><table width=\"600\"><tr><td width=\"50%\"><img id=\"q1\" src=\"https://cdn.example/q.png\" width=\"300\" height=\"auto\" style=\"width:100%;height:auto\"></td><td width=\"50%\"><img id=\"q2\" src=\"https://cdn.example/q.png\" width=\"300\" height=\"auto\" style=\"width:100%;height:auto\"></td></tr></table></td></tr></table>\r\n".as_bytes(), "INBOX").unwrap();
+    for (real, subject, mid) in [(false, "Diff stand-in test", "diffa"), (true, "Diff real test", "diffb")] {
+        st.ingest(format!("From: layout@example.com\r\nTo: me@example.com\r\nSubject: {subject}\r\nDate: Mon, 13 Dec 2027 10:00:00 +0000\r\nMessage-ID: <{mid}@x>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{}\r\n", diff_page(real)).as_bytes(), "INBOX").unwrap();
+    }
+    // a centred 400px column (margin:0 auto, align=center) with an icon row in percentage cells and a centred line: Clean must keep its places
+    st.ingest("From: layout@example.com\r\nTo: me@example.com\r\nSubject: Centre test\r\nDate: Tue, 14 Dec 2027 10:00:00 +0000\r\nMessage-ID: <centre1@x>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<table width=\"100%\"><tr><td><table id=\"kt\" align=\"center\" width=\"400\" style=\"width:400px;margin:0 auto\"><tr><td id=\"kh\" width=\"100%\" style=\"text-align:center\"><p id=\"kp\" style=\"margin:0;text-align:center\"><b>Centred line of text</b></p></td></tr></table><table align=\"center\" width=\"400\" style=\"width:400px;margin:0 auto\"><tr><td width=\"33.3%\"><img id=\"k0\" src=\"https://cdn.example/a.png\" width=\"40\" height=\"auto\" style=\"display:block;margin:0 auto\"></td><td width=\"33.3%\"><img id=\"k1\" src=\"https://cdn.example/a.png\" width=\"40\" height=\"auto\" style=\"display:block;margin:0 auto\"></td><td width=\"33.3%\"><img id=\"k2\" src=\"https://cdn.example/a.png\" width=\"40\" height=\"auto\" style=\"display:block;margin:0 auto\"></td></tr></table></td></tr></table>\r\n".as_bytes(), "INBOX").unwrap();
+    // the Instagram shape: an unsized centred table, the column stated only by max-width / min-width on a block
+    st.ingest("From: layout@example.com\r\nTo: me@example.com\r\nSubject: Container test\r\nDate: Wed, 15 Dec 2027 10:00:00 +0000\r\nMessage-ID: <container1@x>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<table align=\"center\" id=\"ce\" style=\"border-collapse:collapse\"><tr><td><div id=\"cd\" style=\"max-width:400px;min-width:300px\"><p>A long paragraph of words that is much wider than the column the sender asked for, so that the column width is decided by the stated maximum and not by the text, repeated: the quick brown fox jumps over the lazy dog, the quick brown fox jumps over the lazy dog, the quick brown fox jumps over the lazy dog.</p><table width=\"100%\"><tr><td id=\"cc\">cell</td></tr></table></div></td></tr></table>\r\n".as_bytes(), "INBOX").unwrap();
+    // the Instagram canvas: nothing states the outer width; a fixed 394px table inside it decides it, and long text must not widen it
+    st.ingest("From: layout@example.com\r\nTo: me@example.com\r\nSubject: Fixed inner test\r\nDate: Thu, 16 Dec 2027 10:00:00 +0000\r\nMessage-ID: <fixedinner1@x>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<table align=\"center\" id=\"fe\" style=\"border-collapse:collapse\"><tr><td><table width=\"100%\"><tr><td width=\"16\" style=\"display:block;width:16px\">&nbsp;&nbsp;&nbsp;</td><td><table width=\"100%\"><tr><td><table id=\"fi\" width=\"394\" style=\"width:394px;margin:0 auto\"><tr><td id=\"fc\" width=\"394px\"><p>A long caption that is much wider than three hundred and ninety four pixels when it is set on one line, so that the width of the column is the number the sender wrote and not the length of the text: the quick brown fox jumps over the lazy dog and keeps running past the end of the line.</p></td></tr></table></td></tr><tr><td><table width=\"342px\" style=\"width:342px;margin:0 auto\"><tr><td>Another fixed block with some words in it that also run on and on and on.</td></tr></table></td></tr></table></td><td width=\"16\" style=\"display:block;width:16px\">&nbsp;&nbsp;&nbsp;</td></tr></table></td></tr></table>\r\n".as_bytes(), "INBOX").unwrap();
     st.ingest("From: cols@example.com\r\nTo: me@example.com\r\nSubject: Columns test\r\nDate: Mon, 27 Dec 2027 10:00:00 +0000\r\nMessage-ID: <cols1@x>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Intro paragraph before the table, long enough to matter.</p><table><tr><td><p>short</p></td><td><p>SECONDCELL-A</p></td><td><p>tail one</p></td></tr><tr><td><p>a much longer first cell ขอบคุณครับ</p></td><td><p>SECONDCELL-B</p></td></tr><tr><td><p>middle cell</p></td><td><p>SECONDCELL-C</p></td><td><p>tail three</p></td></tr></table><p>after the table</p>\r\n".as_bytes(), "INBOX").unwrap();
     st.ingest("From: grid@example.com\r\nTo: me@example.com\r\nSubject: Grid test\r\nDate: Sun, 26 Dec 2027 10:00:00 +0000\r\nMessage-ID: <grid1@x>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Report intro paragraph that is long enough to count as text.</p><table><tr><td rowspan=2>Group</td><td>alpha item</td><td>1</td><td>note a</td></tr><tr><td>beta longer item here</td><td>1,250</td><td></td></tr><tr><td></td><td>gamma</td><td>33.3%</td><td>note c</td></tr><tr><td>total</td><td>done</td></tr></table><p>after</p>\r\n".as_bytes(), "INBOX").unwrap();
     {
@@ -1408,7 +1483,7 @@ pub fn rich_checks(c: &Controller, check: &mut dyn FnMut(&str, bool, String)) {
     c.set_tab(Tab::Text);
     select(c.sidebar(), 0);
     c.query_now("");
-    let row = (0..40).find(|r| c.row_now(*r).map(|x| x.subject == "HTML styles test").unwrap_or(false)).expect("fixture HTML message");
+    let row = (0..100).find(|r| c.row_now(*r).map(|x| x.subject == "HTML styles test").unwrap_or(false)).expect("fixture HTML message");
     select(c.list(), row);
     check("rich: is not rebuilt while another tab is showing (only the visible tab works)", !c.rich_string().contains("Hello"), String::new());
 
@@ -1486,7 +1561,7 @@ pub fn web_checks(c: &Controller, check: &mut dyn FnMut(&str, bool, String)) {
     c.set_tab(Tab::Text);
     select(c.sidebar(), 0);
     c.query_now("");
-    let row = (0..40).find(|r| c.row_now(*r).map(|x| x.subject == "Web hostile test").unwrap_or(false)).expect("hostile message");
+    let row = (0..100).find(|r| c.row_now(*r).map(|x| x.subject == "Web hostile test").unwrap_or(false)).expect("hostile message");
     select(c.list(), row);
 
     check("web: no engine and no processes exist until the tab is opened", !c.web_view_exists() && c.rule_state() == 0, String::new());
@@ -1555,23 +1630,23 @@ pub fn web_checks(c: &Controller, check: &mut dyn FnMut(&str, bool, String)) {
     check("web: network rules alone (no CSP in the page): still ZERO connections", hits.load(Ordering::Relaxed) == 0, format!("{} hit(s)", hits.load(Ordering::Relaxed)));
 
     // ---- Clean / Original look
-    let find = |subject: &str| (0..12).find(|r| c.row_now(*r).map(|x| x.subject == subject).unwrap_or(false));
+    let find = |subject: &str| (0..100).find(|r| c.row_now(*r).map(|x| x.subject == subject).unwrap_or(false));
     c.set_tab(Tab::Web);
     check("look: Clean is the default and the switch offers the original", c.web_clean() && c.look_button_visible() && c.look_button_title() == "Show original", c.look_button_title());
     let messy = find("Messy styles test").expect("messy fixture");
     select(c.list(), messy);
     let before = c.web_loads();
     c.spin_until(15.0, &|| c.web_loads() > before);
-    let probe = "(function(){var q=function(i){return getComputedStyle(document.getElementById(i)).fontSize}; return [q('big'),q('small'),q('f'),getComputedStyle(document.body).fontSize,document.querySelectorAll('p').length,document.querySelectorAll('br').length,getComputedStyle(document.getElementById('big')).marginTop,document.getElementById('red').style.color||getComputedStyle(document.getElementById('red')).color].join('|')})()";
+    let probe = "(function(){var q=function(i){return getComputedStyle(document.getElementById(i)).fontSize}; return [q('big'),q('small'),q('f'),getComputedStyle(document.body).fontSize,document.querySelectorAll('p').length,document.querySelectorAll('br').length,getComputedStyle(document.getElementById('big')).marginTop,document.getElementById('red').style.color||getComputedStyle(document.getElementById('red')).color,q('hh')].join('|')})()";
     let clean = c.web_eval(probe).unwrap_or_default();
-    check("look: Clean makes every paragraph the same size as the page, drops the spacer and squeezes <br> runs, keeps colour",
-        clean == "14px|14px|14px|14px|2|2|0px|rgb(255, 0, 0)", clean.clone());
+    check("look: Clean makes every paragraph the same size as the page, drops the spacer and squeezes <br> runs, keeps colour, and a heading tag the sender sized (an h1 at 11px) is the page size too",
+        clean == "14px|14px|14px|14px|2|2|0px|rgb(255, 0, 0)|14px", clean.clone());
     let words_clean = c.web_eval("document.body.innerText.replace(/\\s+/g,' ').trim()").unwrap_or_default();
     c.set_web_clean(false);
     check("look: the button now offers the clean look again", c.look_button_title() == "Show clean" && !c.web_clean(), c.look_button_title());
     c.spin_until(15.0, &|| c.web_loads() > before + 1);
     let orig = c.web_eval(probe).unwrap_or_default();
-    check("look: Original keeps the sender's own sizes, spacers and line breaks", orig == "40px|9.333333px|48px|13px|3|5|50px|rgb(255, 0, 0)", orig.clone());
+    check("look: Original keeps the sender's own sizes, spacers and line breaks", orig == "40px|9.333333px|48px|13px|3|5|50px|rgb(255, 0, 0)|11px", orig.clone());
     let words_orig = c.web_eval("document.body.innerText.replace(/\\s+/g,' ').trim()").unwrap_or_default();
     check("look: the words are identical in both looks", words_clean == words_orig && words_clean.contains("สวัสดี"), format!("{words_clean:?} vs {words_orig:?}"));
     // the hostile message under the Original look: still no connection, no script
@@ -1619,6 +1694,157 @@ pub fn web_checks(c: &Controller, check: &mut dyn FnMut(&str, bool, String)) {
         // c has only a height (a scaled-down logo): it keeps that height
         check("images: width capped -> height follows (aspect ratio kept), height-only images keep their height", dims.len() == 3 && dims[..2].iter().all(|(w, h)| (w - h).abs() < 1.5 && *w <= viewport) && dims[2].1 == 20.0, v);
     } else { check("images: fixture present", false, String::new()); }
+    if let Some(w) = find("Centre test") {
+        let ids = "['kt','kp','k0','k1','k2']";
+        let js = format!("{ids}.map(function(i){{var r=document.getElementById(i).getBoundingClientRect();return i+'='+r.left.toFixed(1)+','+r.width.toFixed(1)}}).join(' ')");
+        let parse = |v: &str| -> Vec<(String, f64, f64)> { v.split_whitespace().filter_map(|t| { let (k, r) = t.split_once('=')?; let (l, w) = r.split_once(',')?; Some((k.to_string(), l.parse().ok()?, w.parse().ok()?)) }).collect() };
+        select(c.list(), w);
+        let before = c.web_loads();
+        c.spin_until(8.0, &|| c.web_loads() > before);
+        c.spin_until(0.4, &|| false);
+        let clean = c.web_eval(&js).unwrap_or_default();
+        c.set_web_clean(false);
+        let before = c.web_loads();
+        c.spin_until(8.0, &|| c.web_loads() > before);
+        c.spin_until(0.4, &|| false);
+        let orig = c.web_eval(&js).unwrap_or_default();
+        c.set_web_clean(true);
+        c.spin_until(8.0, &|| false);
+        let (a, b) = (parse(&clean), parse(&orig));
+        let worst = a.iter().zip(b.iter()).map(|(x, y)| (x.1 - y.1).abs().max((x.2 - y.2).abs())).fold(0.0, f64::max);
+        check(&format!("look: a centred column, its icon row and its centred line sit where the sender put them in Clean (worst {worst:.1}px from Original)"), a.len() == 5 && b.len() == 5 && worst <= 3.0, format!("clean {clean} | original {orig}"));
+    } else { check("look: centre fixture present", false, String::new()); }
+    if let Some(w) = find("Container test") {
+        let js = "['ce','cd','cc'].map(function(i){var r=document.getElementById(i).getBoundingClientRect();return i+'='+r.left.toFixed(1)+','+r.width.toFixed(1)}).join(' ')+' scroll='+document.documentElement.scrollWidth+'/'+window.innerWidth";
+        select(c.list(), w);
+        let before = c.web_loads();
+        c.spin_until(8.0, &|| c.web_loads() > before);
+        c.spin_until(0.4, &|| false);
+        let clean = c.web_eval(js).unwrap_or_default();
+        c.set_web_clean(false);
+        let before = c.web_loads();
+        c.spin_until(8.0, &|| c.web_loads() > before);
+        c.spin_until(0.4, &|| false);
+        let orig = c.web_eval(js).unwrap_or_default();
+        c.set_web_clean(true);
+        c.spin_until(8.0, &|| false);
+        let num = |v: &str, key: &str| -> Option<(f64, f64)> { let t = v.split_whitespace().find(|t| t.starts_with(&format!("{key}=")))?; let (l, w) = t[key.len() + 1..].split_once(',')?; Some((l.parse().ok()?, w.parse().ok()?)) };
+        let ok = ["cd", "cc"].iter().all(|k| matches!((num(&clean, k), num(&orig, k)), (Some(a), Some(b)) if (a.0 - b.0).abs() <= 3.0 && (a.1 - b.1).abs() <= 3.0))
+            && matches!(num(&clean, "cd"), Some((_, w)) if (w - 400.0).abs() <= 3.0);
+        check("look: a column stated by max-width keeps that width in Clean (not the whole window)", ok, format!("clean {clean} | original {orig}"));
+    } else { check("look: container fixture present", false, String::new()); }
+    if let Some(w) = find("Fixed inner test") {
+        let js = "['fe','fi','fc'].map(function(i){var r=document.getElementById(i).getBoundingClientRect();return i+'='+r.left.toFixed(1)+','+r.width.toFixed(1)}).join(' ')";
+        select(c.list(), w);
+        let before = c.web_loads();
+        c.spin_until(8.0, &|| c.web_loads() > before);
+        c.spin_until(0.4, &|| false);
+        let clean = c.web_eval(js).unwrap_or_default();
+        c.set_web_clean(false);
+        let before = c.web_loads();
+        c.spin_until(8.0, &|| c.web_loads() > before);
+        c.spin_until(0.4, &|| false);
+        let orig = c.web_eval(js).unwrap_or_default();
+        c.set_web_clean(true);
+        c.spin_until(8.0, &|| false);
+        let num = |v: &str, key: &str| -> Option<(f64, f64)> { let t = v.split_whitespace().find(|t| t.starts_with(&format!("{key}=")))?; let (l, w) = t[key.len() + 1..].split_once(',')?; Some((l.parse().ok()?, w.parse().ok()?)) };
+        let ok = ["fe", "fi", "fc"].iter().all(|k| matches!((num(&clean, k), num(&orig, k)), (Some(a), Some(b)) if (a.0 - b.0).abs() <= 8.0 && (a.1 - b.1).abs() <= 8.0))
+            && matches!(num(&clean, "fe"), Some((_, w)) if w < 470.0);
+        check("look: a canvas whose width comes from a fixed 394px table inside it keeps that width in Clean", ok, format!("clean {clean} | original {orig}"));
+    } else { check("look: fixed inner fixture present", false, String::new()); }
+    if let Some(w) = find("Remote layout test") {
+        let before = c.web_loads();
+        select(c.list(), w);
+        c.spin_until(8.0, &|| c.web_loads() > before);
+        c.spin_until(0.4, &|| false);
+        let v = c.web_eval("['banner','logo','gap','bar','px'].map(function(i){var e=document.getElementById(i);return e?e.naturalWidth+'/'+e.offsetWidth+'x'+e.offsetHeight:'missing'}).join(' ')").unwrap_or_default();
+        let leaked = c.web_eval("document.documentElement.outerHTML.includes('cdn.example') || document.documentElement.outerHTML.includes('t.example')").unwrap_or_default();
+        let dims: Vec<(f64, f64, f64)> = v.split_whitespace().filter_map(|d| {
+            let (nw, rest) = d.split_once('/')?;
+            let (w, h) = rest.split_once('x')?;
+            Some((nw.parse().ok()?, w.parse().ok()?, h.parse().ok()?))
+        }).collect();
+        let ok = dims.len() == 5 && leaked != "1" && leaked != "true"
+            && dims.iter().take(4).all(|(nw, _, _)| *nw == 1.0)
+            && (dims[0].2 - dims[0].1 * 200.0 / 600.0).abs() < 8.0 && dims[0].1 > 80.0 && dims[0].2 > 40.0
+            && (dims[1].1 - 80.0).abs() < 3.0 && (dims[1].2 - 40.0).abs() < 3.0
+            && (dims[2].1 - 20.0).abs() < 3.0 && (dims[2].2 - 40.0).abs() < 3.0
+            && (dims[3].2 - 12.0).abs() < 3.0 && dims[3].1 > 80.0
+            && dims[4].1 <= 2.0 && dims[4].2 <= 2.0;
+        check("web: a blocked remote image keeps the box the sender declared, and its address is not in the page", ok, format!("{v} leaked={leaked}"));
+    } else { check("web: remote layout fixture present", false, String::new()); }
+    if let Some(w) = find("Outline test") {
+        let before = c.web_loads();
+        select(c.list(), w);
+        c.spin_until(8.0, &|| c.web_loads() > before);
+        c.spin_until(0.4, &|| false);
+        // width, height, top, left for the band, the four nav cells and the two cards
+        let v = c.web_eval("['band','n1','n2','n3','n4','c1','c2'].map(function(i){var e=document.getElementById(i);var r=e.getBoundingClientRect();return Math.round(r.width)+'x'+Math.round(r.height)+'@'+Math.round(r.top)+','+Math.round(r.left)}).join(' ')").unwrap_or_default();
+        let leaked = c.web_eval("document.documentElement.outerHTML.includes('cdn.example')").unwrap_or_default();
+        let scroll = c.web_eval("document.documentElement.scrollWidth+' '+window.innerWidth").unwrap_or_default();
+        let boxes: Vec<(f64, f64, f64)> = v.split_whitespace().filter_map(|d| {
+            let (wh, top) = d.split_once('@')?;
+            let (w, h) = wh.split_once('x')?;
+            Some((w.parse().ok()?, h.parse().ok()?, top.split_once(',')?.0.parse().ok()?))
+        }).collect();
+        let cols = |a: usize, b: usize| boxes.len() > b && (boxes[a].2 - boxes[b].2).abs() < 3.0 && (boxes[a].0 - boxes[b].0).abs() < 8.0;
+        let scrolls: Vec<f64> = scroll.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+        let ok = boxes.len() == 7 && leaked != "1" && leaked != "true"
+            && scrolls.len() == 2 && scrolls[0] <= scrolls[1] + 1.0
+            && boxes[0].0 > 200.0 && (boxes[0].1 - 32.0).abs() < 3.0
+            && cols(1, 2) && cols(2, 3) && cols(3, 4)
+            && boxes[1].0 * 3.2 < boxes[0].0 * 1.3 && boxes[1].0 > 40.0
+            && (boxes[1].1 - 32.0).abs() < 3.0
+            && cols(5, 6) && boxes[5].0 > boxes[1].0 + 20.0 && boxes[5].0 * 2.3 < boxes[0].0 * 1.4
+            && (boxes[5].1 - 32.0).abs() < 3.0;
+        check("web: a newsletter with height:auto keeps its columns and an outline band, and does not scroll sideways", ok, format!("{v} scroll={scroll} leaked={leaked}"));
+    } else { check("web: outline fixture present", false, String::new()); }
+    if let (Some(a), Some(b)) = (find("Diff stand-in test"), find("Diff real test")) {
+        let mut geo: Vec<std::collections::HashMap<String, (f64, f64)>> = vec![];
+        for row in [a, b] {
+            let before = c.web_loads();
+            select(c.list(), row);
+            c.spin_until(8.0, &|| c.web_loads() > before);
+            c.spin_until(0.5, &|| false);
+            let ids: Vec<&str> = DIFF_LAYOUTS.iter().flat_map(|(_, i)| i.iter().copied()).collect();
+            let js = format!("[{}].map(function(i){{var e=document.getElementById(i);if(!e)return i+'=missing';var r=e.getBoundingClientRect();return i+'='+r.left.toFixed(1)+','+r.width.toFixed(1)}}).join(' ')", ids.iter().map(|i| format!("'{i}'")).collect::<Vec<_>>().join(","));
+            let v = c.web_eval(&js).unwrap_or_default();
+            geo.push(v.split_whitespace().filter_map(|t| { let (k, rest) = t.split_once('=')?; let (l, w) = rest.split_once(',')?; Some((k.to_string(), (l.parse().ok()?, w.parse().ok()?))) }).collect());
+        }
+        let scroll = c.web_eval("document.documentElement.scrollWidth+' '+window.innerWidth").unwrap_or_default();
+        for (name, ids) in DIFF_LAYOUTS.iter().filter(|(n, _)| !n.starts_with("known limit")) {
+            let mut worst = 0.0f64; let mut detail = String::new();
+            for id in *ids {
+                match (geo[0].get(*id), geo[1].get(*id)) {
+                    (Some(x), Some(y)) => { let d = (x.0 - y.0).abs().max((x.1 - y.1).abs()); if d > worst { worst = d; } detail.push_str(&format!("{id}: stand-in {:.0}+{:.0} real {:.0}+{:.0}; ", x.0, x.1, y.0, y.1)); }
+                    _ => { worst = 999.0; detail.push_str(&format!("{id} missing; ")); }
+                }
+            }
+            check(&format!("diff: {name}: left edge and width agree with the real images (worst {worst:.1}px)"), worst <= 3.0, detail);
+        }
+        let _ = scroll;
+        // known limit, stated rather than hidden: a picture declared 150px wide but styled width:100% fills its (wider) cell when it loads;
+        // the stand-in keeps the declared 150px. The placement of the cell does not move.
+        let j = (geo[0].get("j0"), geo[1].get("j0"));
+        check("diff: known limit: a 150px picture styled width:100% in a wider cell keeps its declared width as a stand-in (the real one fills the cell)",
+            matches!(j, (Some(a), Some(b)) if (a.1 - 150.0).abs() < 3.0 && b.1 > a.1 + 10.0 && (a.0 - b.0).abs() < 3.0), format!("{j:?}"));
+    } else { check("diff: fixtures present", false, String::new()); }
+    if let Some(w) = find("Outline plain test") {
+        let before = c.web_loads();
+        select(c.list(), w);
+        c.spin_until(8.0, &|| c.web_loads() > before);
+        c.spin_until(0.4, &|| false);
+        let v = c.web_eval("['p1','p2','p3','side','txt','q1','q2'].map(function(i){var e=document.getElementById(i);var r=e.getBoundingClientRect();return Math.round(r.width)+'x'+Math.round(r.height)+'@'+Math.round(r.top)}).join(' ')").unwrap_or_default();
+        let scroll = c.web_eval("document.documentElement.scrollWidth+' '+window.innerWidth").unwrap_or_default();
+        let b: Vec<(f64, f64, f64)> = v.split_whitespace().filter_map(|d| { let (wh, t) = d.split_once('@')?; let (w, h) = wh.split_once('x')?; Some((w.parse().ok()?, h.parse().ok()?, t.parse().ok()?)) }).collect();
+        let sc: Vec<f64> = scroll.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+        // three unwidthed cells stay a row of equal slices; the text column keeps more room than the image beside it; nested halves stay side by side
+        let ok = b.len() == 7 && sc.len() == 2 && sc[0] <= sc[1] + 1.0
+            && (b[0].2 - b[1].2).abs() < 3.0 && (b[1].2 - b[2].2).abs() < 3.0 && (b[0].0 - b[2].0).abs() < 8.0 && b[0].0 > 40.0
+            && b[4].0 > b[3].0 * 1.5 && b[3].0 > 40.0
+            && (b[5].2 - b[6].2).abs() < 3.0 && (b[5].0 - b[6].0).abs() < 8.0 && b[5].0 > 40.0;
+        check("web: slices without cell widths, an image beside text, and nested tables keep their shape", ok, format!("{v} scroll={scroll}"));
+    } else { check("web: outline plain fixture present", false, String::new()); }
     if let Some(w) = find("Wide table test") {
         let before = c.web_loads();
         select(c.list(), w);
@@ -1648,7 +1874,7 @@ pub fn tablecell_checks(c: &Controller, check: &mut dyn FnMut(&str, bool, String
     c.set_tab(Tab::Rich);
     select(c.sidebar(), 0);
     c.query_now("");
-    let find = |subject: &str| (0..40).find(|r| c.row_now(*r).map(|x| x.subject == subject).unwrap_or(false));
+    let find = |subject: &str| (0..100).find(|r| c.row_now(*r).map(|x| x.subject == subject).unwrap_or(false));
     let (Some(row), Some(wide)) = (find("Cells test"), find("Wide cells test")) else { crate::prep::set_grid_tables(false); return check("tablecells: fixtures present", false, String::new()) };
     select(c.list(), row);
     let cells = c.rich_cells_for_test();
