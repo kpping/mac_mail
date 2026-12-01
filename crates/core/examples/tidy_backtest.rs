@@ -33,7 +33,7 @@ fn main() {
                     let text: String = m.text_body.iter().filter_map(|&i| match &m.parts[i as usize].body { PartType::Text(x) => Some(x.to_string()), _ => None }).collect::<Vec<_>>().join("\n");
                     if !text.trim().is_empty() {
                         c[0] += 1;
-                        let (old, new) = (tidy_v1(&text.replace('\u{a0}', " ")), tidy_plain(&text));
+                        let (old, new) = (tidy_v1(&text.chars().map(|c| if matches!(c, '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}') { ' ' } else { c }).collect::<String>()), tidy_plain(&text));
                         let indented = |t: &str| t.lines().filter(|l| l.starts_with("  ") && !l.trim_start().starts_with('>')).count() as u64;
                         c[6] += indented(&old); c[7] += indented(&new); // a no-break space and a space look the same: not a change
                         if old != new {

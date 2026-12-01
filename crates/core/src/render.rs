@@ -359,6 +359,10 @@ fn addrs(a: Option<&Address<'_>>) -> String {
         .join(", ")
 }
 
+/// Space characters other than the ordinary one that the Text tab treats as one: no-break, Ogham, the en/em/thin family and the narrow
+/// and medium ones. The ideographic space U+3000 is not among them: CJK text uses it as paragraph indentation.
+fn space_like(c: char) -> bool { matches!(c, '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}') }
+
 /// Characters that draw nothing and that senders use as padding (preheaders of newsletters): a line made only of them is a blank line.
 fn invisible(c: char) -> bool { matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}' | '\u{034f}' | '\u{00ad}') }
 
@@ -496,8 +500,9 @@ fn lone_indented(lines: &[&str]) -> Vec<bool> {
 /// characters count as blank; blank lines at the top and bottom removed and any run of them cut to one (never more than two line breaks
 /// in a row), the indentation of a line that is indented alone between unindented lines removed (a paragraph indent), and no blank line between two lines that are only a URL (a converter's artifact: the list of links stays one block). Indentation of two or more spaces, quote markers, tabs and aligned blocks (tables) are the sender's layout and stay.
 pub fn tidy_plain(s: &str) -> String {
-    // no-break spaces are spaces here: padding made of them is indentation like any other, and a monospace view has no use for the difference
-    let s = s.replace("\r\n", "\n").replace('\r', "\n").replace('\u{a0}', " ");
+    // the other space characters (no-break, en, em, thin ...) are spaces here: runs of them are indentation or gaps like any other, and a
+    // monospace view has no use for the difference (Word writes memo headers with a run of en spaces)
+    let s: String = s.replace("\r\n", "\n").replace('\r', "\n").chars().map(|c| if space_like(c) { ' ' } else { c }).collect();
     let lines: Vec<&str> = s.split('\n').map(|l| l.trim_end()).collect();
     let keep = aligned_lines(&lines);
     let lone = lone_indented(&lines);
@@ -742,6 +747,9 @@ mod tests {
             "Hi\n\n<https://a.example/x>\n<https://a.example/y>\nhttps://a.example/z\n<https://a.example/w>\n\nbye\n\nhttps://a.example/v\n\nmore");
         // a line with a URL and other words is text, not a link line
         assert_eq!(tidy_plain("<https://a.example/x>\n\nsee https://a.example/y\n\n<https://a.example/z>"), "<https://a.example/x>\n\nsee https://a.example/y\n\n<https://a.example/z>");
+        // Word writes a memo header with a run of en spaces; every kind of space counts as one, except the wide ideographic one
+        assert_eq!(tidy_plain("วันที่\u{2002}\u{2002}\u{2002}\u{2002}1 ธันวาคม\n\nเรื่อง\u{2003}\u{2009}\u{202f}x"), "วันที่ 1 ธันวาคม\n\nเรื่อง x");
+        assert_eq!(tidy_plain("a\u{3000}\u{3000}b"), "a\u{3000}\u{3000}b");
         // any script, a multi-byte first character, no panic
         let thai = "ที่  ข้อความ\nที่  ข้อความ\n·  x  y\nที่  ข้อความ";
         assert_eq!(tidy_plain(thai), "ที่ ข้อความ\nที่ ข้อความ\n· x y\nที่ ข้อความ", "prose with double spaces, not a table");
