@@ -24,6 +24,11 @@ pub struct Rendered {
     pub truncated: bool,
     /// True when the body text came from the HTML part (the sender's plain text was missing, junk, or flattened a table).
     pub body_from_html: bool,
+    /// The message's `text/plain` part(s), decoded (transfer encoding, charset) and nothing else: no clean-up, no choosing the
+    /// HTML instead, line endings as sent. What the Text tab shows. Empty when `has_plain` is false.
+    pub text_raw: String,
+    /// False when the message has no `text/plain` part at all (HTML only).
+    pub has_plain: bool,
     /// Real attachments only: images embedded in the HTML body (Content-ID) are not listed.
     pub attachments: Vec<Attachment>,
     /// How many embedded (inline) parts were left out of `attachments`.
@@ -351,7 +356,15 @@ pub fn render(raw: &[u8]) -> Option<Rendered> {
     let has_any_table = !html.is_empty() && html.to_ascii_lowercase().contains("<table");
     let mut body = crate::textnorm::normalize_text(&choose_body_full(&plain, &html_text, has_table, has_any_table));
     let body_from_html = !html_text.trim().is_empty() && body == html_text.trim();
+    let has_plain = m.text_body.iter().any(|&i| matches!(m.parts[i as usize].body, PartType::Text(_)));
+    let mut text_raw = plain;
     let mut truncated = false;
+    if text_raw.len() > BODY_CAP {
+        let mut n = BODY_CAP;
+        while !text_raw.is_char_boundary(n) { n -= 1; }
+        text_raw.truncate(n);
+        truncated = true;
+    }
     if body.len() > BODY_CAP {
         let mut n = BODY_CAP;
         while !body.is_char_boundary(n) { n -= 1; }
@@ -383,6 +396,8 @@ pub fn render(raw: &[u8]) -> Option<Rendered> {
         body,
         truncated,
         body_from_html,
+        text_raw,
+        has_plain,
         attachments,
         inline_parts,
         from_list: mailboxes(m.from()),
@@ -401,6 +416,23 @@ mod tests {
     /// A multipart/alternative message with these two parts.
     fn alt(plain: &str, html: &str) -> Vec<u8> {
         format!("From: a@x.example\r\nTo: b@x.example\r\nSubject: t\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{plain}\r\n--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}\r\n--b--\r\n").into_bytes()
+    }
+
+    #[test]
+    fn text_raw_is_the_plain_part_exactly_as_sent() {
+        // HTML source, a template, padding, trailing spaces, tabs, a quote: none of it is judged or tidied
+        let plain = "<div>hi</div>  \n\n\n    ${name} &nbsp;\n\tindented\n> quoted   \nlast";
+        let html = "<html><body><p>The real text</p></body></html>";
+        let r = render(&alt(plain, html)).unwrap();
+        assert!(r.has_plain);
+        assert_eq!(r.text_raw.replace("\r\n", "\n"), plain, "decoded text/plain, byte for byte");
+        // no plain part: nothing to show, and it says so
+        let only = "From: a@x.example\r\nSubject: t\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>only html</p>\r\n";
+        let r = render(only.as_bytes()).unwrap();
+        assert!(!r.has_plain && r.text_raw.is_empty());
+        // transfer encoding and charset are decoded
+        let qp = "From: a@x.example\r\nSubject: t\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\ncaf=E9 =\r\nok\r\n";
+        assert_eq!(render(qp.as_bytes()).unwrap().text_raw.trim_end(), "café ok");
     }
 
     #[test]

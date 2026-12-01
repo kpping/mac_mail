@@ -727,16 +727,10 @@ impl Controller {
         let mut out = self.header_block(m, r.id);
         let base16 = out.encode_utf16().count();
         self.ivars().hidden_history.set(0);
-        let mut marks = vec![];
-        match mail_core::quotes::find_history(&m.body, &m.subject) {
-            Some(h) => {
-                let c = mail_core::quotes::compose(&m.body, &h, &self.ivars().open_blocks.borrow(), Some("│ "));
-                self.ivars().hidden_history.set(c.blocks);
-                marks = marks16(&c.text, &c.pieces, base16);
-                out += &c.text;
-            }
-            None => out += &m.body,
-        }
+        let marks = vec![];
+        // The Text tab prints what the sender wrote: the decoded text/plain part, untouched (CRLF drawn as a line break).
+        if m.has_plain { out += &m.text_raw.replace("\r\n", "\n").replace('\r', "\n"); }
+        else { out += "(This message has no plain-text part. See the Rich or Web tab.)"; }
         if m.truncated { out += "\n\n[message truncated for display]"; }
         Some((out, marks, base16))
     }
@@ -747,11 +741,11 @@ impl Controller {
         let total = attr.length();
         // SAFETY: attribute names are AppKit constants; each value is the type AppKit documents for it.
         unsafe {
-            attr.addAttribute_value_range(NSFontAttributeName, &*self.font_for(&Style::default()), NSRange::new(0, total));
+            // monospace, so the sender's own column layout (signatures, ASCII tables, quote marks) lines up; no tab-column guessing
+            attr.addAttribute_value_range(NSFontAttributeName, &*self.named_font(self.ivars().settings.borrow().mono_font.as_deref(), true, self.base_size(), false, false), NSRange::new(0, total));
             attr.addAttribute_value_range(NSForegroundColorAttributeName, &*NSColor::labelColor(), NSRange::new(0, total));
             attr.addAttribute_value_range(NSParagraphStyleAttributeName, &*self.para(), NSRange::new(0, total));
             self.apply_boost(&attr, NSRange::new(0, total));
-            self.align_tab_blocks(&attr, self.text_avail_width(tv));
             for m in marks {
                 let r = NSRange::new(m.start, m.len);
                 match m.kind {

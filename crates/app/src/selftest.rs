@@ -1193,19 +1193,10 @@ pub fn history_checks(c: &Controller, check: &mut dyn FnMut(&str, bool, String))
     let row = (0..12).find(|r| c.row_now(*r).map(|x| x.subject == "RE: Order 4471").unwrap_or(false)).expect("fixture reply chain");
     select(c.list(), row);
     let (h1, h2) = ("▸ Malee Suksan · Tuesday, December 12, 2023 4:17 PM · RE: Order 4471", "▸ Somchai · Monday, December 11, 2023 9:02 AM · Order 4471");
+    // the Text tab prints the sender's plain text as it is: no cards, no folding, no marks
     let t = c.tab_view_text(Tab::Text);
-    check("cards: Text shows the newest message, then one closed header line per earlier message",
-        t.contains("Thanks, I will check and revert tomorrow. ขอบคุณครับ") && t.contains(h1) && t.contains(h2) && !t.contains("SECRETWORD-OLD") && !t.contains("Placing the order"), t.lines().last().unwrap_or("").to_string());
-    check("cards: clicking the first header (a real link in the Text view) opens only that card, with a left rule",
-        c.follow_link_for_test(Tab::Text, "Malee Suksan ·") && { let t = c.tab_view_text(Tab::Text); t.contains("▾ Malee Suksan") && t.contains("│ Please confirm the order today. SECRETWORD-OLD") && t.contains(h2) && !t.contains("Placing the order") } && c.open_cards_for_test() == vec![true], format!("{:?}", c.open_cards_for_test()));
-    check("cards: clicking it again closes it", c.follow_link_for_test(Tab::Text, "Malee Suksan ·") && !c.tab_view_text(Tab::Text).contains("SECRETWORD-OLD") && c.tab_view_text(Tab::Text).contains(h1), String::new());
-    c.toggle_all_for_test();
-    let t2 = c.tab_view_text(Tab::Text);
-    check("cards: opening every card opens everything, nothing lost, original order", t2.contains("│ SECRETWORD-OLD") || t2.contains("SECRETWORD-OLD"), String::new());
-    check("cards: every original line is there once expanded", ["Please confirm the order today. SECRETWORD-OLD", "Placing the order as discussed.", "Sent: Monday, December 11, 2023 9:02 AM"].iter().all(|l| t2.contains(&format!("│ {l}"))) && t2.find("SECRETWORD-OLD") < t2.find("Placing the order"), String::new());
-    c.toggle_all_for_test();
-    check("cards: closing every card closes them again", !c.tab_view_text(Tab::Text).contains("SECRETWORD-OLD") && c.tab_view_text(Tab::Text).contains(h2), String::new());
-
+    check("cards: Text prints the plain part as sent, with no cards, links or rules added",
+        t.contains("Thanks, I will check and revert tomorrow. ขอบคุณครับ") && !t.contains('▸') && !t.contains('▾') && !t.contains("│ ") && c.open_cards_for_test().is_empty(), t.lines().last().unwrap_or("").to_string());
     c.set_tab(Tab::Rich);
     select(c.list(), row + 1); select(c.list(), row);
     let r = c.rich_string();
@@ -1239,7 +1230,7 @@ pub fn column_checks(c: &Controller, check: &mut dyn FnMut(&str, bool, String)) 
     let row = (0..16).find(|r| c.row_now(*r).map(|x| x.subject == "Columns test").unwrap_or(false));
     let Some(row) = row else { return check("columns: fixture present", false, String::new()) };
     select(c.list(), row);
-    for tab in [Tab::Text, Tab::Rich] {
+    for tab in [Tab::Rich] { // the Text tab prints the plain part as sent: it does not lay out columns
         c.set_tab(tab);
         let a = c.tab_layout_for_test(tab, "SECONDCELL-A");
         let b = c.tab_layout_for_test(tab, "SECONDCELL-B");
@@ -1268,6 +1259,7 @@ pub fn grid_checks(c: &Controller, check: &mut dyn FnMut(&str, bool, String)) {
     for tab in [Tab::Text, Tab::Rich] {
         c.set_tab(tab);
         let t = c.tab_view_text(tab);
+        if tab == Tab::Text { check(&format!("id: the header block shows the message id in {tab:?}"), t.contains(&format!("\nId: {id}\n---")) && id > 0, format!("id {id}")); continue; }
         let rows_ok = t.lines().any(|l| l.starts_with("Group\talpha item\t1\tnote a")) && t.lines().any(|l| l.starts_with('\u{200b}') && l.contains("beta longer item here\t1,250"))
             && t.lines().any(|l| l.starts_with('\u{200b}') && l.contains("gamma\t33.3%\tnote c"));
         check(&format!("grid {tab:?}: rows keep every column (empty first cells, spans)"), rows_ok, t.lines().filter(|l| l.contains('\t')).collect::<Vec<_>>().join(" / "));
@@ -1354,7 +1346,7 @@ pub fn view_checks(c: &Controller, check: &mut dyn FnMut(&str, bool, String)) {
     s.line_gap = 6.0; s.font_size = 17.0; s.mono_font = Some("Menlo".into()); s.text_font = Some("Helvetica Neue".into());
     c.set_settings_for_test(s);
     let t2 = body_at(Tab::Text);
-    check("settings: line gap, size and font family come from the config", t2.as_ref().map(|x| (x.0.contains("Helvetica"), x.1, x.2)) == Some((true, 17.0, 6.0)), format!("{t2:?}"));
+    check("settings: line gap, size and font family (monospace for Text) come from the config", t2.as_ref().map(|x| (x.0.contains("Menlo"), x.1, x.2)) == Some((true, 17.0, 6.0)), format!("{t2:?}"));
 
     let mut on = base.clone(); on.weight_boost = Boost::On; on.boost = 1.5;
     c.set_settings_for_test(on);
@@ -1641,10 +1633,8 @@ pub fn table_checks(c: &Controller, check: &mut dyn FnMut(&str, bool, String)) {
     select(c.list(), row);
 
     let t = c.tab_view_text(Tab::Text);
-    check("tables: Text shows each row as Label: value lines, records separated by a blank line",
-        t.contains("Dear team,\n\nCustomer: 20076\nCode: Q421\nLimit: 70,000,000\nBalance: 31,276,951\nAvailable: 38,723,049\n\nCustomer: 20077\nCode: B07\nLimit: 10,000\nAvailable: 5,000\n\nRegards"),
-        t.lines().skip(6).take(4).collect::<Vec<_>>().join(" | "));
-    check("tables: an empty cell is left out, not shown as a blank label", !t.contains("Balance: \n") && !t.contains("Balance:\n"), String::new());
+    check("tables: a message with only an HTML table has no plain part, so Text says so and does not rebuild the table",
+        t.contains("no plain-text part") && !t.contains("Customer: 20076"), t.lines().skip(6).take(2).collect::<Vec<_>>().join(" | "));
     check("tables: Text is still one plain style (the stacked block adds no formatting)", c.tab_is_single_style(Tab::Text), String::new());
     check("tables: Copy table is offered for this message", c.copy_button_visible() && c.copy_menu_titles() == ["Copy for spreadsheet", "Copy as Markdown"], format!("{:?}", c.copy_menu_titles()));
 
