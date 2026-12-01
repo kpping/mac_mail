@@ -137,6 +137,7 @@ pub fn html_to_text(html: &str) -> String {
     let mut i = 0;
     let (mut pre, mut skip): (usize, Option<(String, usize)>) = (0, None); // skip = (tag name, nesting depth)
     let mut pending_nl = 0usize; // newlines owed before the next visible text
+    let mut block_gap = false; // a table block was just written: its blank line must survive the closing of the cells round it
     let mut pending_space = false;
     let mut pending_bullet = false;
     let mut list_depth = 0usize;
@@ -163,6 +164,7 @@ pub fn html_to_text(html: &str) -> String {
                     if !out.is_empty() { out.push_str(&"\n".repeat(nl)); }
                     out.push_str(plain);
                     pending_nl = 2;
+                    block_gap = true;
                     pending_space = false;
                     i = *end;
                     continue;
@@ -204,7 +206,8 @@ pub fn html_to_text(html: &str) -> String {
                             // an empty cell (a spacer) does not end the row's line
                             if !seg.is_empty() { prev_single = !seg.contains('\n') && seg.chars().count() <= SHORT_CELL; }
                         }
-                        pending_nl = pending_nl.min(1); // no blank line after the last paragraph of a cell
+                        // no blank line after the last paragraph of a cell, except the one a table block asked for
+                        pending_nl = if block_gap { pending_nl.max(2) } else { pending_nl.min(1) };
                     }
                 }
                 if n == "li" && !tag.closing { pending_bullet = true; }
@@ -240,6 +243,7 @@ pub fn html_to_text(html: &str) -> String {
             merge_open = false;
             if std::mem::take(&mut pending_bullet) { out.push_str("• "); }
             pending_space = true; // a space separates this word from the next one in the same chunk
+            block_gap = false;
             out.push_str(&word.replace('\u{a0}', " "));
         }
         if chunk.ends_with(|c: char| c.is_whitespace()) { pending_space = true; } else if !chunk.is_empty() { pending_space = false; }
@@ -872,6 +876,7 @@ pub fn html_to_rich_with(html: &str, opts: RichOptions) -> RichDoc {
     let mut i = 0;
     let (mut pre, mut skip): (usize, Option<(String, usize)>) = (0, None);
     let (mut pending_nl, mut pending_space, mut pending_tab, mut pending_bullet) = (0usize, false, false, false);
+    let mut block_gap = false; // a table block was just written: its blank line must survive the closing of the cells round it
     let mut cell_starts: Vec<usize> = Vec::new();
     let (mut prev_single, mut merge_open) = (false, false);
 
@@ -938,6 +943,7 @@ pub fn html_to_rich_with(html: &str, opts: RichOptions) -> RichDoc {
                     }
                     if at < plain.len() { put(&mut doc, &st, &plain[at..]); }
                     (pending_nl, pending_space, pending_tab, pending_bullet) = (2, false, false, false);
+                    block_gap = true;
                     i = *end;
                     continue;
                 }
@@ -988,7 +994,7 @@ pub fn html_to_rich_with(html: &str, opts: RichOptions) -> RichDoc {
                             let seg = doc.text[c..].trim();
                             if !seg.is_empty() { prev_single = !seg.contains('\n') && seg.chars().count() <= SHORT_CELL; }
                         }
-                        pending_nl = pending_nl.min(1);
+                        pending_nl = if block_gap { pending_nl.max(2) } else { pending_nl.min(1) }; // the blank line after a table block stays
                     }
                 }
                 // --- a table drawn as cells: each cell is its own paragraph(s) ending with a newline; nothing between cells
@@ -1015,6 +1021,7 @@ pub fn html_to_rich_with(html: &str, opts: RichOptions) -> RichDoc {
                         if g.cells.len() == g.info.placed.len() { doc.grids.push(Grid { ncols: g.info.ncols, nrows: g.info.nrows, header_rows: g.info.header_rows, cells: g.cells }); }
                     }
                     pending_nl = 2;
+                    block_gap = true;
                 }
                 if n == "li" && !tag.closing { pending_bullet = true; }
                 if n == "hr" && !tag.closing && !in_cell!() { let st = cur!(); put(&mut doc, &st, "\n----\n"); pending_nl = 0; } // a rule inside a table cell is decoration
@@ -1071,6 +1078,7 @@ pub fn html_to_rich_with(html: &str, opts: RichOptions) -> RichDoc {
             }
             pending_space = true;
             let shown = word.replace('\u{a0}', " ");
+            block_gap = false;
             put(&mut doc, &st, &if in_cell!() { split_sara_am(&shown) } else { shown });
         }
         // judge the DECODED text: a chunk that is just "&nbsp;" is whitespace even though the raw text ends in ';'
@@ -1321,6 +1329,25 @@ mod tests {
         assert_eq!(cell_text(&d, g, 1, 0), Some("น\u{0E4D}\u{0E49}\u{0E32}\n"));
         // outside the table nothing changes
         assert!(d.text.ends_with("ทำ"), "{:?}", d.text);
+    }
+
+    #[test]
+    fn a_blank_line_follows_a_stacked_table_even_when_it_ends_its_cell() {
+        // a mailer's layout wraps the stacked records in a cell, and the next paragraph is in the next row
+        let stack = "<table border=1><tr><th>A</th><th>B</th><th>C</th><th>D</th><th>E</th></tr><tr><td>1</td><td>2</td><td>3</td><td>4</td><td>5</td></tr></table>";
+        let h = format!("<table><tr><td><p>Before</p></td></tr><tr><td>{stack}</td></tr><tr><td><p>After the stack</p></td></tr></table><p>Last</p>");
+        for t in [html_to_text(&h), html_to_rich(&h).text] {
+            assert!(t.contains("Before\n\nA: 1\nB: 2\nC: 3\nD: 4\nE: 5\n\nAfter the stack\n\nLast"), "{t:?}");
+        }
+        // the same without a wrapper, and the cell after it holding a table of its own
+        let h2 = format!("<p>Before</p>{stack}<p>After</p>");
+        assert!(html_to_text(&h2).ends_with("E: 5\n\nAfter") && html_to_rich(&h2).text.ends_with("E: 5\n\nAfter"));
+        // ordinary last-in-cell paragraphs still add no blank line
+        let plain = "<table><tr><td><p>one</p></td></tr><tr><td><p>two</p></td></tr></table>";
+        assert_eq!(html_to_text(plain), "one\ntwo");
+        assert_eq!(html_to_rich(plain).text, "one\ntwo");
+        // the gap is asked for once: text after the blank line follows normally
+        assert!(!html_to_text(&h).contains("\n\n\n"));
     }
 
     #[test]
