@@ -230,11 +230,13 @@ pub fn run(c: &Controller) {
 
     }
 
-    if wants("tabs") { tab_checks(c, &mut check); }
+    if wants("tabs") { let t = std::time::Instant::now(); tab_checks(c, &mut check); println!("TIME tabs: {} ms", t.elapsed().as_millis()); }
     if c.store_dir().contains("mailapp-fixture") {
         type Suite = fn(&Controller, &mut dyn FnMut(&str, bool, String));
         let suites: [(&str, Suite); 13] = [("rich", rich_checks), ("history", history_checks), ("view", view_checks), ("columns", column_checks), ("grid", grid_checks), ("recipients", recipient_checks), ("tables", table_checks), ("web", web_checks), ("refresh", refresh_checks), ("readstate", read_state_checks), ("flags", flag_checks), ("receipt", receipt_checks), ("compose", compose_checks)];
-        for (name, f) in suites { if wants(name) { f(c, &mut check); } }
+        for (name, f) in suites {
+            if wants(name) { let t = std::time::Instant::now(); f(c, &mut check); println!("TIME {name}: {} ms", t.elapsed().as_millis()); }
+        }
     }
 
     let rss = std::process::Command::new("ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output()
@@ -1478,11 +1480,14 @@ pub fn web_checks(c: &Controller, check: &mut dyn FnMut(&str, bool, String)) {
     select(c.list(), row);
 
     check("web: no engine and no processes exist until the tab is opened", !c.web_view_exists() && c.rule_state() == 0, String::new());
+    let t0 = std::time::Instant::now();
     c.set_tab(Tab::Web);
     let ready = c.spin_until(15.0, &|| c.rule_state() >= 2);
     check("web: the network-blocking rules compile", ready && c.rule_state() == 2, format!("state {}", c.rule_state()));
+    println!("TIME web rules: {} ms", t0.elapsed().as_millis());
     let loaded = c.spin_until(15.0, &|| c.web_loads() >= 1);
     check("web: the page loads", loaded && c.web_view_exists(), format!("{} load(s)", c.web_loads()));
+    println!("TIME web load: {} ms", t0.elapsed().as_millis());
     std::thread::sleep(std::time::Duration::from_millis(500));
     c.spin_until(1.0, &|| false);
 
@@ -1593,8 +1598,10 @@ pub fn web_checks(c: &Controller, check: &mut dyn FnMut(&str, bool, String)) {
         check("buttons: the visible action buttons do not overlap (Show original + Copy table)", f.len() >= 2 && !overlap && c.buttons_on_tab_row(), format!("{:?}", f.iter().map(|r| (r.origin.x.round(), r.size.width.round())).collect::<Vec<_>>()));
     }
     if let Some(w) = find("Image ratio test") {
+        let before = c.web_loads();
         select(c.list(), w);
-        c.spin_until(8.0, &|| false);
+        c.spin_until(8.0, &|| c.web_loads() > before); // the page is in; then a moment for layout and images
+        c.spin_until(0.4, &|| false);
         let v = c.web_eval("['a','b','c'].map(i => { var e = document.getElementById(i); return e.offsetWidth + 'x' + e.offsetHeight; }).join(' ') + ' ' + window.innerWidth").unwrap_or_default();
         let viewport: f64 = v.split_whitespace().nth(3).and_then(|x| x.parse().ok()).unwrap_or(0.0);
         let dims: Vec<(f64, f64)> = v.split_whitespace().take(3).filter_map(|d| d.split_once('x')).filter_map(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))).collect();
@@ -1603,8 +1610,10 @@ pub fn web_checks(c: &Controller, check: &mut dyn FnMut(&str, bool, String)) {
         check("images: width capped -> height follows (aspect ratio kept), height-only images keep their height", dims.len() == 3 && dims[..2].iter().all(|(w, h)| (w - h).abs() < 1.5 && *w <= viewport) && dims[2].1 == 20.0, v);
     } else { check("images: fixture present", false, String::new()); }
     if let Some(w) = find("Wide table test") {
+        let before = c.web_loads();
         select(c.list(), w);
-        c.spin_until(8.0, &|| false);
+        c.spin_until(8.0, &|| c.web_loads() > before); // the page is in; then a moment for layout and images
+        c.spin_until(0.4, &|| false);
         let v = c.web_eval("document.documentElement.scrollWidth + ' ' + window.innerWidth").unwrap_or_default();
         let nums: Vec<f64> = v.split_whitespace().filter_map(|x| x.parse().ok()).collect();
         check("layout: Clean look never scrolls sideways, even for a 1200px nowrap table", nums.len() == 2 && nums[0] <= nums[1] + 1.0, v);
