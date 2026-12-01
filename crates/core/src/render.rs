@@ -24,8 +24,9 @@ pub struct Rendered {
     pub truncated: bool,
     /// True when the body text came from the HTML part (the sender's plain text was missing, junk, or flattened a table).
     pub body_from_html: bool,
-    /// The message's `text/plain` part(s), decoded (transfer encoding, charset) and nothing else: no clean-up, no choosing the
-    /// HTML instead, line endings as sent. What the Text tab shows. Empty when `has_plain` is false.
+    /// The message's `text/plain` part(s), decoded (transfer encoding, charset) and only lightly tidied (`tidy_plain`: the ends of the text
+    /// and of every line trimmed, runs of blank lines cut to one). No choosing the HTML instead, no changes inside a line, indentation
+    /// kept. What the Text tab shows. Empty when `has_plain` is false.
     pub text_raw: String,
     /// False when the message has no `text/plain` part at all (HTML only).
     pub has_plain: bool,
@@ -342,6 +343,28 @@ fn addrs(a: Option<&Address<'_>>) -> String {
         .join(", ")
 }
 
+/// The light tidy of the Text tab: line endings as `\n`, spaces at the end of every line and blank lines at the top and bottom removed, the
+/// start of the first line trimmed, and any run of blank lines cut to one (so never more than two line breaks in a row). A line's left
+/// side is left alone: indentation is the sender's layout (signatures, ASCII tables, `>` quote marks).
+pub fn tidy_plain(s: &str) -> String {
+    let s = s.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(s.len());
+    let mut blank = 0usize;
+    for line in s.split('\n') {
+        let l = line.trim_end();
+        if l.is_empty() { blank += 1; continue; }
+        if out.is_empty() {
+            out.push_str(l.trim_start());
+        } else {
+            out.push('\n');
+            if blank > 0 { out.push('\n'); }
+            out.push_str(l);
+        }
+        blank = 0;
+    }
+    out
+}
+
 pub fn render(raw: &[u8]) -> Option<Rendered> {
     let m = MessageParser::default().parse(raw)?;
     // The plain and HTML alternatives, read separately so we can pick the better one.
@@ -360,7 +383,7 @@ pub fn render(raw: &[u8]) -> Option<Rendered> {
     let mut body = crate::textnorm::normalize_text(&choose_body_full(&plain, &html_text, has_table, has_any_table));
     let body_from_html = !html_text.trim().is_empty() && body == html_text.trim();
     let has_plain = m.text_body.iter().any(|&i| matches!(m.parts[i as usize].body, PartType::Text(_)));
-    let mut text_raw = plain;
+    let mut text_raw = tidy_plain(&plain);
     let mut truncated = false;
     if text_raw.len() > BODY_CAP {
         let mut n = BODY_CAP;
@@ -422,20 +445,31 @@ mod tests {
     }
 
     #[test]
-    fn text_raw_is_the_plain_part_exactly_as_sent() {
-        // HTML source, a template, padding, trailing spaces, tabs, a quote: none of it is judged or tidied
-        let plain = "<div>hi</div>  \n\n\n    ${name} &nbsp;\n\tindented\n> quoted   \nlast";
+    fn text_raw_is_the_plain_part_as_sent_with_only_a_light_tidy() {
+        // HTML source, a template, padding, a tab, a quote: none of it is judged or rewritten, and indentation stays
+        let plain = "\n\n  <div>hi</div>  \n\n\n\n    ${name} &nbsp;\n\tindented\n> quoted   \n\n\nlast  \n\n";
         let html = "<html><body><p>The real text</p></body></html>";
         let r = render(&alt(plain, html)).unwrap();
         assert!(r.has_plain);
-        assert_eq!(r.text_raw.replace("\r\n", "\n"), plain, "decoded text/plain, byte for byte");
+        assert_eq!(r.text_raw, "<div>hi</div>\n\n    ${name} &nbsp;\n\tindented\n> quoted\n\nlast");
         // no plain part: nothing to show, and it says so
         let only = "From: a@x.example\r\nSubject: t\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>only html</p>\r\n";
         let r = render(only.as_bytes()).unwrap();
         assert!(!r.has_plain && r.text_raw.is_empty());
         // transfer encoding and charset are decoded
         let qp = "From: a@x.example\r\nSubject: t\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\ncaf=E9 =\r\nok\r\n";
-        assert_eq!(render(qp.as_bytes()).unwrap().text_raw.trim_end(), "café ok");
+        assert_eq!(render(qp.as_bytes()).unwrap().text_raw, "café ok");
+    }
+
+    #[test]
+    fn tidy_plain_never_leaves_more_than_two_line_breaks_in_a_row_and_keeps_indentation() {
+        assert_eq!(tidy_plain("a\r\n\r\n\r\n\r\nb"), "a\n\nb");
+        assert_eq!(tidy_plain("a\n   \n\t\n \nb"), "a\n\nb", "lines of only spaces count as blank");
+        assert_eq!(tidy_plain("a\r\rb"), "a\n\nb", "a lone CR is a line break");
+        assert_eq!(tidy_plain("   \n  top\n    kept\n"), "top\n    kept", "the first line is trimmed, the others keep their indent");
+        assert_eq!(tidy_plain(" \n\n \t"), "");
+        assert_eq!(tidy_plain("x \u{a0}\n y"), "x\n y", "a no-break space at the end of a line goes too");
+        for s in ["", "a", "a\n\nb", "  \n\n"] { assert_eq!(tidy_plain(&tidy_plain(s)), tidy_plain(s), "idempotent: {s:?}"); }
     }
 
     #[test]
