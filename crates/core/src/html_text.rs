@@ -138,6 +138,8 @@ pub fn html_to_text(html: &str) -> String {
     let (mut pre, mut skip): (usize, Option<(String, usize)>) = (0, None); // skip = (tag name, nesting depth)
     let mut pending_nl = 0usize; // newlines owed before the next visible text
     let mut block_gap = false; // a table block was just written: its blank line must survive the closing of the cells round it
+    // a browser draws a <br> on an empty line (a second <br>, or <div><br></div>) as a blank line: has this line any text yet, and did it hold only nbsp
+    let (mut line_has_text, mut saw_nbsp) = (false, false);
     let mut pending_space = false;
     let mut pending_bullet = false;
     let mut list_depth = 0usize;
@@ -192,8 +194,14 @@ pub fn html_to_text(html: &str) -> String {
                     newline!(if first_in_cell { 1 } else { 2 });
                 }
                 else if n == "br" && flat_tables.iter().any(|&(a, b)| i > a && i <= b) { pending_space = true; }
+                else if n == "br" && !tag.closing { if line_has_text { newline!(1); } else { newline!(2); } line_has_text = false; }
                 else if LINE.contains(&n) { newline!(1); }
                 else if (n == "td" || n == "th") && !tag.closing && !out.is_empty() && pending_nl == 0 { pending_space = true; }
+                if n != "br" && (BLOCK.contains(&n) || LINE.contains(&n)) {
+                    // an empty <div> that held only &nbsp; is a blank line too
+                    if tag.closing && n == "div" && !line_has_text && saw_nbsp { newline!(2); }
+                    line_has_text = false; saw_nbsp = false;
+                }
                 if n == "tr" || n == "table" { prev_single = false; merge_open = false; }
                 if n == "td" || n == "th" {
                     if !tag.closing {
@@ -211,7 +219,7 @@ pub fn html_to_text(html: &str) -> String {
                     }
                 }
                 if n == "li" && !tag.closing { pending_bullet = true; }
-                if n == "hr" && !tag.closing { out.push_str("\n----\n"); pending_nl = 0; }
+                if n == "hr" && !tag.closing { out.push_str("\n----\n"); pending_nl = 0; line_has_text = true; }
                 continue;
             }
         }
@@ -226,14 +234,16 @@ pub fn html_to_text(html: &str) -> String {
             if pending_nl > 0 && !out.is_empty() { out.push_str(&"\n".repeat(pending_nl)); }
             pending_nl = 0;
             if std::mem::take(&mut pending_bullet) { out.push_str("• "); }
+            line_has_text = true;
             out.push_str(&text.replace('\r', ""));
             continue;
         }
         for word in text.split(|c: char| c.is_whitespace() && c != '\u{a0}') {
             // padding made of non-breaking spaces at the start of a line is layout noise, not text
             let line_start = pending_nl > 0 || out.is_empty() || out.ends_with('\n');
+            let raw_word = word;
             let word: &str = if line_start { word.trim_start_matches('\u{a0}') } else { word };
-            if word.is_empty() { pending_space = true; continue; }
+            if word.is_empty() { if !raw_word.is_empty() { saw_nbsp = true; } pending_space = true; continue; }
             if pending_nl > 0 {
                 if !out.is_empty() { out.push_str(&"\n".repeat(pending_nl)); }
                 pending_nl = 0;
@@ -244,6 +254,7 @@ pub fn html_to_text(html: &str) -> String {
             if std::mem::take(&mut pending_bullet) { out.push_str("• "); }
             pending_space = true; // a space separates this word from the next one in the same chunk
             block_gap = false;
+            line_has_text = true;
             out.push_str(&word.replace('\u{a0}', " "));
         }
         if chunk.ends_with(|c: char| c.is_whitespace()) { pending_space = true; } else if !chunk.is_empty() { pending_space = false; }
@@ -877,6 +888,8 @@ pub fn html_to_rich_with(html: &str, opts: RichOptions) -> RichDoc {
     let (mut pre, mut skip): (usize, Option<(String, usize)>) = (0, None);
     let (mut pending_nl, mut pending_space, mut pending_tab, mut pending_bullet) = (0usize, false, false, false);
     let mut block_gap = false; // a table block was just written: its blank line must survive the closing of the cells round it
+    // a browser draws a <br> on an empty line (a second <br>, or <div><br></div>) as a blank line: has this line any text yet, and did it hold only nbsp
+    let (mut line_has_text, mut saw_nbsp) = (false, false);
     let mut cell_starts: Vec<usize> = Vec::new();
     let (mut prev_single, mut merge_open) = (false, false);
 
@@ -981,8 +994,14 @@ pub fn html_to_rich_with(html: &str, opts: RichOptions) -> RichDoc {
                     newline!(if first_in_cell { 1 } else { 2 });
                 }
                 else if n == "br" && flat_tables.iter().any(|&(a, b)| i > a && i <= b) { pending_space = true; }
+                else if n == "br" && !tag.closing { if line_has_text { newline!(1); } else { newline!(2); } line_has_text = false; }
                 else if LINE.contains(&n) { newline!(1); }
                 else if (n == "td" || n == "th") && !tag.closing && !doc.text.is_empty() && pending_nl == 0 { pending_tab = true; }
+                if n != "br" && (BLOCK.contains(&n) || LINE.contains(&n)) {
+                    // an empty <div> that held only &nbsp; is a blank line too
+                    if tag.closing && n == "div" && !line_has_text && saw_nbsp { newline!(2); }
+                    line_has_text = false; saw_nbsp = false;
+                }
                 if n == "tr" || n == "table" { prev_single = false; merge_open = false; }
                 if n == "td" || n == "th" {
                     if !tag.closing {
@@ -1024,7 +1043,7 @@ pub fn html_to_rich_with(html: &str, opts: RichOptions) -> RichDoc {
                     block_gap = true;
                 }
                 if n == "li" && !tag.closing { pending_bullet = true; }
-                if n == "hr" && !tag.closing && !in_cell!() { let st = cur!(); put(&mut doc, &st, "\n----\n"); pending_nl = 0; } // a rule inside a table cell is decoration
+                if n == "hr" && !tag.closing && !in_cell!() { let st = cur!(); put(&mut doc, &st, "\n----\n"); pending_nl = 0; line_has_text = true; } // a rule inside a table cell is decoration
                 if n == "img" && !tag.closing {
                     let small = |k: &str| attr(tag.attrs, k).and_then(|v| v.trim_end_matches("px").trim().parse::<u32>().ok()).is_some_and(|v| v <= 2);
                     let src = attr(tag.attrs, "src").unwrap_or_default();
@@ -1034,6 +1053,7 @@ pub fn html_to_rich_with(html: &str, opts: RichOptions) -> RichDoc {
                         else if pending_tab { put_sep(&mut doc, &st, "\t"); }
                         else if pending_space && !doc.text.is_empty() && !doc.text.ends_with(['\n', ' ', '\t']) { put_sep(&mut doc, &st, " "); }
                         pending_tab = false;
+                        line_has_text = true;
                         doc.images.push(ImageRef { at: doc.text.len(), src: decode_entities(src.trim()), alt: attr(tag.attrs, "alt").map(|a| decode_entities(&a)).unwrap_or_default() });
                         put(&mut doc, &st, "\u{FFFC}");
                         pending_space = true;
@@ -1054,14 +1074,16 @@ pub fn html_to_rich_with(html: &str, opts: RichOptions) -> RichDoc {
             pending_nl = 0;
             if std::mem::take(&mut pending_bullet) { put_sep(&mut doc, &st, "• "); }
             let t = text.replace('\r', "").replace('\u{ad}', "");
+            line_has_text = true;
             put(&mut doc, &st, &if in_cell!() { split_sara_am(&t) } else { t });
             continue;
         }
         for word in text.split(|c: char| c.is_whitespace() && c != '\u{a0}') {
             let word = word.replace('\u{ad}', ""); // soft hyphens are layout hints, not text
             let line_start = pending_nl > 0 || doc.text.is_empty() || doc.text.ends_with('\n');
+            let had_text = !word.is_empty();
             let word = if line_start { word.trim_start_matches('\u{a0}').to_string() } else { word }; // nbsp padding at a line start is noise
-            if word.is_empty() || word.chars().all(|c| c == '\u{a0}') { pending_space = true; continue; } // nbsp-only = just whitespace
+            if word.is_empty() || word.chars().all(|c| c == '\u{a0}') { if had_text { saw_nbsp = true; } pending_space = true; continue; } // nbsp-only = just whitespace
             if pending_nl > 0 {
                 if !doc.text.is_empty() && !cell_fresh!() { put_sep(&mut doc, &st, &"\n".repeat(pending_nl)); }
                 pending_nl = 0;
@@ -1079,6 +1101,7 @@ pub fn html_to_rich_with(html: &str, opts: RichOptions) -> RichDoc {
             pending_space = true;
             let shown = word.replace('\u{a0}', " ");
             block_gap = false;
+            line_has_text = true;
             put(&mut doc, &st, &if in_cell!() { split_sara_am(&shown) } else { shown });
         }
         // judge the DECODED text: a chunk that is just "&nbsp;" is whitespace even though the raw text ends in ';'
@@ -1329,6 +1352,31 @@ mod tests {
         assert_eq!(cell_text(&d, g, 1, 0), Some("น\u{0E4D}\u{0E49}\u{0E32}\n"));
         // outside the table nothing changes
         assert!(d.text.ends_with("ทำ"), "{:?}", d.text);
+    }
+
+    #[test]
+    fn a_browser_draws_a_second_br_and_an_empty_block_as_a_blank_line_so_do_we_never_more_than_one() {
+        let both = |h: &str| { let (t, r) = (html_to_text(h), html_to_rich(h).text); assert_eq!(t, r, "plain and Rich agree for {h}"); t };
+        // two line breaks in a row, or more: one blank line
+        assert_eq!(both("a<br><br>b"), "a\n\nb");
+        assert_eq!(both("a<br><br><br><br>b"), "a\n\nb");
+        assert_eq!(both("<p>Name<br><br>Title<br>Company</p>"), "Name\n\nTitle\nCompany");
+        // an empty div with only a <br> (an editor's blank line), one or several
+        assert_eq!(both("<div>a</div><div><br></div><div>b</div>"), "a\n\nb");
+        assert_eq!(both("<div>a</div><div><br></div><div><br></div><div><br></div><div>b</div>"), "a\n\nb");
+        // an empty div with &nbsp;, like an empty paragraph
+        assert_eq!(both("<div>a</div><div>&nbsp;</div><div>b</div>"), "a\n\nb");
+        assert_eq!(both("<p>a</p><p>&nbsp;</p><p>b</p>"), "a\n\nb");
+        // the author's line break on a line with text, and adjacent divs, are not blank lines
+        assert_eq!(both("a<br>b"), "a\nb");
+        assert_eq!(both("<div>a<br></div><div>b</div>"), "a\nb");
+        assert_eq!(both("<div>a</div><div>b</div>"), "a\nb");
+        assert_eq!(both("<div>a<br>b</div>"), "a\nb");
+        // at the start or end of the text a blank line is nothing
+        assert_eq!(both("<br><br>a<br><br>"), "a");
+        assert_eq!(both("<div><br></div><div>a</div>"), "a");
+        // a list item and a heading keep their own spacing
+        assert_eq!(both("<ul><li>x</li><li>y<br></li></ul><p>z</p>"), "• x\n• y\n\nz");
     }
 
     #[test]
