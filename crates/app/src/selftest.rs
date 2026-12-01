@@ -1241,7 +1241,10 @@ pub fn column_checks(c: &Controller, check: &mut dyn FnMut(&str, bool, String)) 
         check(&format!("columns {tab:?}: a row's cells share one line"), one_line, t.lines().find(|l| l.contains("SECONDCELL-A")).unwrap_or("").to_string());
         check(&format!("columns {tab:?}: the second column starts at the same x in every row, wherever the first cell ends"), aligned, format!("{a:?} {b:?} {cc:?}"));
         let stops_ok = a.as_ref().is_some_and(|x| x.0.len() == 2 && x.0[0] < x.0[1]);
-        check(&format!("columns {tab:?}: one tab stop per column gap, increasing"), stops_ok, format!("{:?}", a.map(|x| x.0)));
+        check(&format!("columns {tab:?}: one tab stop per column gap, increasing"), stops_ok, format!("{:?}", a.as_ref().map(|x| x.0.clone())));
+        // a long last cell wraps under its own column, not back at the left margin
+        let hang = c.rich_indent_at("SECONDCELL-A").map(|x| x.1);
+        check(&format!("columns {tab:?}: the last column hangs: wrapped lines start at the last tab stop"), matches!((hang, a.as_ref().and_then(|x| x.0.last().copied())), (Some(h), Some(l)) if (h - l).abs() < 0.5 && l > 20.0), format!("{hang:?} {:?}", a.map(|x| x.0)));
     }
     c.set_tab(Tab::Text);
     select(c.list(), row + 1); select(c.list(), row);

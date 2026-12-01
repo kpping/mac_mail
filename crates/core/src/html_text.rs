@@ -100,9 +100,13 @@ fn has_link_or_image(seg: &str) -> bool {
 }
 
 /// Rendered blocks for the data tables of a document, keyed by the byte offset where each table starts.
-fn table_blocks(html: &str) -> std::collections::HashMap<usize, (usize, String, Vec<(usize, usize)>)> {
+/// Also the byte ranges of grid-like tables whose cells hold line breaks and that stay in the flowing text (links are kept there):
+/// inside them a `<br>` is a space, so a cell is one line and the cells of a row share it, tab separated.
+type Blocks = std::collections::HashMap<usize, (usize, String, Vec<(usize, usize)>)>;
+fn table_blocks(html: &str) -> (Blocks, Vec<(usize, usize)>) {
     let mut m = std::collections::HashMap::new();
-    if !html.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"<table")) { return m; }
+    let mut flat = Vec::new();
+    if !html.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"<table")) { return (m, flat); }
     for t in scan_tables(html) {
         if t.info.kind == TableKind::Data {
             let (plain, bold) = t.data.render();
@@ -111,9 +115,11 @@ fn table_blocks(html: &str) -> std::collections::HashMap<usize, (usize, String, 
             // a small plain table (Excel paste, report grid): the real grid, one row per line, tab separated
             let (plain, bold) = t.data.render_tabs();
             m.insert(t.start, (t.end, plain, bold));
+        } else if t.data.br_grid() {
+            flat.push((t.start, t.end)); // stays in the flowing text (it has links, or cells too long for the grid)
         }
     }
-    m
+    (m, flat)
 }
 
 pub fn html_to_text(html: &str) -> String {
@@ -124,7 +130,7 @@ pub fn html_to_text(html: &str) -> String {
     let mut pending_space = false;
     let mut pending_bullet = false;
     let mut list_depth = 0usize;
-    let blocks = table_blocks(html);
+    let (blocks, flat_tables) = table_blocks(html);
     // cells of a non-data table: short one-line cells share a line (tab separated; the window aligns the columns), like the rows of the table
     let mut cell_starts: Vec<usize> = Vec::new();
     let (mut prev_single, mut merge_open) = (false, false);
@@ -173,6 +179,7 @@ pub fn html_to_text(html: &str) -> String {
                     let first_in_cell = n == "p" && cell_starts.last().is_some_and(|&c| out[c..].trim().is_empty());
                     newline!(if first_in_cell { 1 } else { 2 });
                 }
+                else if n == "br" && flat_tables.iter().any(|&(a, b)| i > a && i <= b) { pending_space = true; }
                 else if LINE.contains(&n) { newline!(1); }
                 else if (n == "td" || n == "th") && !tag.closing && !out.is_empty() && pending_nl == 0 { pending_space = true; }
                 if n == "tr" || n == "table" { prev_single = false; merge_open = false; }
@@ -256,6 +263,13 @@ pub struct TableInfo {
     /// Cells holding SEVERAL blocks (paragraphs, lists, tables) of their own: a sign of layout.
     pub block_cells: usize,
     pub nested_tables: usize,
+    /// Cells of the tables nested inside this one (all depths).
+    pub nested_cells: usize,
+    /// Cells that hold a line break (`<br>`): their text is more than one line when drawn.
+    pub br_cells: usize,
+    /// Longest cell that is neither a full-width banner (colspan across every column) nor in the last column: the cells a
+    /// tab column has to hold. A long last column can wrap under itself; a long banner is just a line.
+    pub max_cell_inner: usize,
     pub has_header: bool,
     pub border: bool,
     /// Cells draw their own borders in CSS (how tables pasted from Excel/Outlook look).
@@ -296,7 +310,7 @@ struct CellRec { text: String, cs: usize, rs: usize, th: bool }
 struct TCtx {
     row_cols: Vec<usize>, cur_cols: usize, in_row: bool,
     cells: usize, text_cells: usize, chars: usize, max_chars: usize, numeric: usize, img_cells: usize, block_cells: usize,
-    nested: usize, header: bool, border: bool, css_border: bool, width100: bool, spans: usize,
+    nested: usize, nested_cells: usize, br_cells: usize, cur_br: bool, header: bool, border: bool, css_border: bool, width100: bool, spans: usize,
     cell: Option<(String, usize, usize)>, // (text, images, block elements)
     cur_meta: Option<(usize, usize, bool)>, // (colspan, rowspan, is_th) of the open cell
     cur_row: Vec<CellRec>, grid: Vec<Vec<CellRec>>,
@@ -309,6 +323,7 @@ fn norm_cell(t: &str) -> String { t.split_whitespace().collect::<Vec<_>>().join(
 impl TCtx {
     fn end_cell(&mut self) {
         let Some((text, imgs, blocks)) = self.cell.take() else { return };
+        if std::mem::take(&mut self.cur_br) { self.br_cells += 1; }
         let t = norm_cell(&text);
         let n = t.chars().count();
         if n > 0 {
@@ -346,6 +361,7 @@ impl TCtx {
         let text_share = if self.cells == 0 { 0.0 } else { self.text_cells as f32 / self.cells as f32 };
         let numeric_share = if self.text_cells == 0 { 0.0 } else { self.numeric as f32 / self.text_cells as f32 };
         let rows = widths.len();
+        let max_inner = self.grid.iter().flat_map(|r| { let n = r.len(); r.iter().enumerate().filter(move |(j, c)| c.cs < cols && j + 1 < n).map(|(_, c)| c.text.chars().count()) }).max().unwrap_or(0);
         let kind = if self.nested > 0 || rows < 2 || cols < 2 || self.img_cells * 4 > self.cells.max(1) || avg > 80.0 || self.block_cells * 3 > self.cells.max(1) {
             TableKind::Layout
         } else if mode_share >= 0.8 && text_share >= 0.6 && avg <= 40.0 && self.max_chars <= 200 && (self.header || numeric_share >= 0.2 || self.border || self.css_border) {
@@ -356,6 +372,7 @@ impl TCtx {
         let info = TableInfo {
             depth, rows, cols, cells: self.cells, text_cells: self.text_cells, avg_cell_chars: avg, max_cell_chars: self.max_chars,
             numeric_cells: self.numeric, image_cells: self.img_cells, block_cells: self.block_cells, nested_tables: self.nested,
+            nested_cells: self.nested_cells, br_cells: self.br_cells, max_cell_inner: max_inner,
             has_header: self.header, border: self.border, css_border: self.css_border, width_100: self.width100, spans: self.spans, uniform: mode_share, kind,
         };
         (info, self.grid, grid, covered)
@@ -470,7 +487,7 @@ pub(crate) fn scan_tables(html: &str) -> Vec<Scanned> {
                         c.width100 = attr(tag.attrs, "width").is_some_and(|w| w.trim() == "100%");
                         stack.push(c);
                     }
-                    ("table", true) => { if let Some(c) = stack.pop() { let d = stack.len(); finish(c, d, i, &mut out); } }
+                    ("table", true) => { if let Some(c) = stack.pop() { let d = stack.len(); let n = c.cells + c.nested_cells; finish(c, d, i, &mut out); if let Some(p) = stack.last_mut() { p.nested_cells += n; } } }
                     ("tr", false) => { if let Some(c) = stack.last_mut() { c.end_row(); c.in_row = true; } }
                     ("tr", true) => { if let Some(c) = stack.last_mut() { c.end_row(); } }
                     ("td" | "th", false) => {
@@ -493,7 +510,7 @@ pub(crate) fn scan_tables(html: &str) -> Vec<Scanned> {
                     }
                     ("td" | "th", true) => { if let Some(c) = stack.last_mut() { c.end_cell(); } }
                     ("img", false) => { if let Some(cell) = stack.last_mut().and_then(|c| c.cell.as_mut()) { cell.1 += 1; } }
-                    ("br", false) => { if let Some(cell) = stack.last_mut().and_then(|c| c.cell.as_mut()) { cell.0.push(' '); } }
+                    ("br", false) => { if let Some(c) = stack.last_mut() { if let Some(cell) = c.cell.as_mut() { cell.0.push(' '); c.cur_br = true; } } }
                     (b, false) if (BLOCK.contains(&b) || LINE.contains(&b)) && !matches!(b, "tr" | "tbody" | "thead" | "tfoot" | "br") => {
                         if let Some(cell) = stack.last_mut().and_then(|c| c.cell.as_mut()) { cell.2 += 1; }
                     }
@@ -515,6 +532,13 @@ pub(crate) fn scan_tables(html: &str) -> Vec<Scanned> {
 
 /// Find every table in an HTML document and classify it.
 pub fn analyze_tables(html: &str) -> Vec<TableInfo> { scan_tables(html).into_iter().map(|s| s.info).collect() }
+
+/// For a backtest: per table, whether the tab-grid rule accepts it, whether it is a grid-like table with line breaks inside cells
+/// (the case a flowing table renders badly), and whether it holds a link or image.
+pub struct GridReport { pub info: TableInfo, pub grid_ok: bool, pub br_grid: bool, pub has_link_or_image: bool }
+pub fn grid_report(html: &str) -> Vec<GridReport> {
+    scan_tables(html).into_iter().map(|t| GridReport { grid_ok: t.info.kind != TableKind::Data && t.data.tab_grid_verdict(false), br_grid: t.info.kind != TableKind::Data && t.data.br_grid(), has_link_or_image: has_link_or_image(&html[t.start..t.end]), info: t.info }).collect()
+}
 
 /// The data tables of a document, in reading order, with their content.
 pub fn data_tables(html: &str) -> Vec<TableData> {
@@ -580,10 +604,25 @@ impl TableData {
 
     /// A small table of short text cells that is not a data table: shown as its real grid, rows joined by tabs
     /// (the window turns the tabs into measured columns).
-    pub fn tab_grid_ok(&self) -> bool {
+    pub fn tab_grid_ok(&self) -> bool { self.tab_grid_verdict(false) }
+
+    /// A grid-like table whose cells have line breaks: a small two-or-more column table of text, at most one small nested block,
+    /// no images, no cell over 200 characters.
+    pub fn br_grid(&self) -> bool {
         let i = &self.info;
-        i.nested_tables == 0 && i.image_cells == 0 && i.cols >= 2 && i.cols <= 24 && self.rows.len() >= 2 && self.rows.len() <= 500
-            && i.max_cell_chars <= 60 && i.text_cells >= 4
+        let small_nested = i.nested_tables == 0 || (i.nested_tables == 1 && i.nested_cells * 4 <= i.cells);
+        i.br_cells > 0 && i.image_cells == 0 && i.cols >= 2 && i.cols <= 24 && self.rows.len() >= 2 && self.rows.len() <= 500 && i.text_cells >= 4 && small_nested && i.max_cell_chars <= 200
+    }
+
+    /// `relaxed` = false is the earlier rule, kept so a backtest can compare the two.
+    pub fn tab_grid_verdict(&self, relaxed: bool) -> bool {
+        let i = &self.info;
+        let shape = i.image_cells == 0 && i.cols >= 2 && i.cols <= 24 && self.rows.len() >= 2 && self.rows.len() <= 500 && i.text_cells >= 4;
+        if !relaxed { return shape && i.nested_tables == 0 && i.max_cell_chars <= 60; }
+        // a small nested block (a signature or button table inside a form) does not make the table layout; banners and the last
+        // column may be long (a banner is a line, the last column wraps under itself)
+        let small_nested = i.nested_tables == 0 || (i.nested_tables == 1 && i.nested_cells * 4 <= i.cells);
+        shape && small_nested && i.max_cell_inner <= 60 && i.max_cell_chars <= 200
     }
 
     /// Rows as tab-separated lines (empty and covered cells keep their column), title lines first, header row bold.
@@ -753,7 +792,7 @@ fn style_for(cur: &Style, tag: &str, attrs: &str, links: &mut Vec<String>, lists
 /// HTML -> text plus style runs, links and image markers, in one pass. Same safety rules as `html_to_text`.
 pub fn html_to_rich(html: &str) -> RichDoc {
     let mut doc = RichDoc::default();
-    let blocks = table_blocks(html);
+    let (blocks, flat_tables) = table_blocks(html);
     let mut stack: Vec<(String, Style)> = Vec::new();
     let mut lists: Vec<(bool, u32)> = Vec::new(); // (ordered, counter)
     let mut i = 0;
@@ -848,6 +887,7 @@ pub fn html_to_rich(html: &str) -> RichDoc {
                     let first_in_cell = n == "p" && cell_starts.last().is_some_and(|&c| doc.text[c..].trim().is_empty());
                     newline!(if first_in_cell { 1 } else { 2 });
                 }
+                else if n == "br" && flat_tables.iter().any(|&(a, b)| i > a && i <= b) { pending_space = true; }
                 else if LINE.contains(&n) { newline!(1); }
                 else if (n == "td" || n == "th") && !tag.closing && !doc.text.is_empty() && pending_nl == 0 { pending_tab = true; }
                 if n == "tr" || n == "table" { prev_single = false; merge_open = false; }
@@ -1113,6 +1153,36 @@ mod tests {
         assert!(t2.starts_with("first\n\nsecond\nside") || t2.starts_with("first\n\nsecond side"), "{t2:?}");
         assert!(t2.contains(&format!("{}\nx", long.trim())), "{t2:?}");
         assert_eq!(html_to_rich(&h2).plain(), t2);
+    }
+
+    #[test]
+    fn a_form_table_with_line_breaks_in_cells_keeps_one_line_per_row_and_its_links() {
+        // a two-column form: every cell is "local text<br>English text", full-width banner rows, links in the last row
+        let h = "<table style='border:1px solid #aaa'>\
+            <tr><td colspan=2>Company<br>COMPANY LTD</td></tr>\
+            <tr><td>ชื่อ<br>Name</td><td>สมชาย<br>Somchai</td></tr>\
+            <tr><td>ตำแหน่ง<br>Position</td><td>ผู้จัดการ<br>Manager</td></tr>\
+            <tr><td>แผนก<br>Dept</td><td>บัญชี<br>Accounts</td></tr>\
+            <tr><td colspan=2>Approve<br><a href='https://x.example/a'>Link one</a></td></tr></table>";
+        let t = html_to_text(h);
+        assert!(t.lines().any(|l| l == "ชื่อ Name\tสมชาย Somchai"), "{t:?}");
+        assert!(t.lines().any(|l| l == "ตำแหน่ง Position\tผู้จัดการ Manager"), "{t:?}");
+        assert!(t.lines().any(|l| l == "Company COMPANY LTD"), "a banner is one plain line: {t:?}");
+        let r = html_to_rich(h);
+        assert!(r.text.lines().any(|l| l == "ชื่อ Name\tสมชาย Somchai"), "{:?}", r.text);
+        assert!(r.runs.iter().any(|x| x.style.link.and_then(|i| r.links.get(i as usize)).map(String::as_str) == Some("https://x.example/a")), "the link survives");
+        // the words are the same as before; only the line breaks inside cells became spaces
+        assert_eq!(t.split_whitespace().collect::<Vec<_>>().join(" "), "Company COMPANY LTD ชื่อ Name สมชาย Somchai ตำแหน่ง Position ผู้จัดการ Manager แผนก Dept บัญชี Accounts Approve Link one");
+    }
+
+    #[test]
+    fn line_breaks_stay_line_breaks_in_layout_tables_and_outside_tables() {
+        // an address block in a layout table (one column) and a <br> outside any table: unchanged
+        let t = html_to_text("<table><tr><td>Street 1<br>City<br>Country</td></tr></table><p>a<br>b</p>");
+        assert!(t.contains("Street 1\nCity\nCountry") && t.contains("a\nb"), "{t:?}");
+        // a table that holds a big nested layout is not a form
+        let nested = format!("<table><tr><td>one<br>two</td><td>x</td></tr><tr><td><table><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table></td><td>y</td></tr></table>");
+        assert!(html_to_text(&nested).contains("one\ntwo"), "{:?}", html_to_text(&nested));
     }
 
     #[test]

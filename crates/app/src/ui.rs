@@ -1036,7 +1036,7 @@ impl Controller {
         }
         if x > avail * 0.85 { return; } // too wide to read as columns: leave the default tab interval
         let arr = NSArray::from_retained_slice(&tabs);
-        for (start, line, _) in rows {
+        for (ri, (start, line, _)) in rows.iter().enumerate() {
             let range = NSRange::new(*start, line.encode_utf16().count());
             let old = unsafe { attr.attribute_atIndex_effectiveRange(NSParagraphStyleAttributeName, *start, std::ptr::null_mut()) };
             let ps = self.para();
@@ -1045,6 +1045,8 @@ impl Controller {
                 ps.setHeadIndent(o.headIndent());
             }
             ps.setTabStops(Some(&arr));
+            // a long last cell wraps under its own column, not back at the left margin (rows that fill every column only)
+            if !numeric[ncols - 1] && cells[ri].len() == ncols { ps.setHeadIndent(x); }
             // SAFETY: NSParagraphStyleAttributeName takes an NSParagraphStyle.
             unsafe { attr.addAttribute_value_range(NSParagraphStyleAttributeName, &ps, attr.string().paragraphRangeForRange(range)); }
         }
