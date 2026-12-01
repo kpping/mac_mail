@@ -18,6 +18,10 @@ use objc2_app_kit::{NSTextBlock, NSTextBlockDimension, NSTextBlockLayer, NSTextB
 /// Cell padding (each side) and border, in points.
 const PAD: f64 = 4.0;
 const BORDER: f64 = 0.5;
+/// A cell is drawn its asked width plus this much (padding and a border on each side) when the asked width binds, whether it is a
+/// single cell or one that spans columns, so a cell asked for `pitch - CELL_EDGE` takes exactly `pitch`. (A cell whose text is narrower than
+/// the asked width shrinks to the text: the table can come out narrower than planned, never wider.)
+const CELL_EDGE: f64 = 9.0;
 /// Room added to every measured width: a column sized exactly to its widest cell wraps it once padding and rounding are added.
 const SLACK: f64 = 4.0;
 /// Thai has no spaces and breaks anywhere; keep at least this many characters of a Thai word together.
@@ -127,6 +131,10 @@ impl Controller {
             texts.push(text);
         }
         let (widths, fit, _) = share_widths(&min, &pref, avail);
+        // whole points: the layout floors a cell's width, so with a fractional plan the columns of one row would differ from another row's. A
+        // shared-out table rounds down so it never grows past the pane; the others round up so no text is squeezed by a fraction.
+        let widths: Vec<f64> = widths.iter().map(|w| if fit == Fit::Shrunk { w.floor() } else { w.ceil() }).collect();
+        if std::env::var_os("MMAIL_GRID_TIMING").is_some() { println!("GRID planned widths (column pitch): {:?} fit {fit:?}, sum {:.1}", widths.iter().map(|w| (w * 10.0).round() / 10.0).collect::<Vec<_>>(), widths.iter().sum::<f64>()); }
         // number columns: at least 60% of the filled body cells are numbers
         let numeric: Vec<bool> = (0..n).map(|c| {
             let col: Vec<&str> = g.cells.iter().zip(&texts).filter(|(x, _)| x.p.col == c && x.p.cs == 1 && x.p.row >= g.header_rows).map(|(_, t)| t.as_str()).filter(|t| !t.trim().is_empty()).collect();
@@ -140,10 +148,14 @@ impl Controller {
         for (cell, r) in g.cells.iter().zip(ranges) {
             let p = cell.p;
             if p.col >= n { continue; }
-            let w: f64 = widths[p.col..(p.col + p.cs).min(n)].iter().sum::<f64>() - 2.0 * PAD - BORDER;
+            // Every cell, spanning or not, is asked for its covered columns' pitch less CELL_EDGE. A spanning cell must have a width of its own
+            // (without one it is sized by its text and the row shifts), and the pitches are whole points so the layout's rounding cannot make
+            // a row's columns differ from another's.
             let block = {
                 let b = NSTextTableBlock::initWithTable_startingRow_rowSpan_startingColumn_columnSpan(NSTextTableBlock::alloc(), &table, p.row as isize, p.rs as isize, p.col as isize, p.cs as isize);
-                b.setValue_type_forDimension(w.max(1.0), NSTextBlockValueType::AbsoluteValueType, NSTextBlockDimension::Width);
+                let covered: f64 = widths[p.col..(p.col + p.cs).min(n)].iter().sum();
+                let content = covered - CELL_EDGE;
+                b.setValue_type_forDimension(content.max(1.0), NSTextBlockValueType::AbsoluteValueType, NSTextBlockDimension::Width);
                 b.setWidth_type_forLayer(BORDER, NSTextBlockValueType::AbsoluteValueType, NSTextBlockLayer::Border);
                 b.setWidth_type_forLayer(PAD, NSTextBlockValueType::AbsoluteValueType, NSTextBlockLayer::Padding);
                 b.setBorderColor(Some(&NSColor::separatorColor()));
@@ -255,6 +267,31 @@ impl Controller {
                 xs.windows(2).any(|w| w[1] <= w[0])
             }).count()
         }
+    }
+
+    /// Left edge and width of every table cell as the layout drew it: (row, column, column span, x, width).
+    pub fn rich_cell_rects_for_test(&self) -> Vec<(isize, isize, isize, f64, f64)> {
+        let Some(tv) = self.ivars().rich.get() else { return vec![] };
+        let mut out = Vec::new();
+        // SAFETY: the layout manager, container and storage belong to this view; offsets come from the string itself.
+        unsafe {
+            let (Some(lm), Some(cont), Some(st)) = (tv.layoutManager(), tv.textContainer(), tv.textStorage()) else { return out };
+            lm.ensureLayoutForTextContainer(&cont);
+            let mut at = 0usize;
+            while at < st.length() {
+                let pr = st.string().paragraphRangeForRange(NSRange::new(at, 0));
+                let ps = st.attribute_atIndex_effectiveRange(NSParagraphStyleAttributeName, at, std::ptr::null_mut());
+                if let Some(b) = ps.as_ref().and_then(|p| p.downcast_ref::<NSParagraphStyle>()).and_then(|p| p.textBlocks().firstObject()) {
+                    if let Some(c) = b.downcast_ref::<NSTextTableBlock>() {
+                        let g = lm.glyphIndexForCharacterAtIndex(at);
+                        let r = lm.layoutRectForTextBlock_atIndex_effectiveRange(&b, g, std::ptr::null_mut());
+                        out.push((c.startingRow(), c.startingColumn(), c.columnSpan(), r.origin.x, r.size.width));
+                    }
+                }
+                at = (pr.location + pr.length).max(at + 1);
+            }
+        }
+        out
     }
 
     /// (alignment as an integer, tail indent) of the paragraph holding `needle` in the Rich view.

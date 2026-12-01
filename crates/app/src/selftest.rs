@@ -357,6 +357,12 @@ pub fn snapshot(c: &Controller, path: &str) {
     }
     match std::env::var("SNAPSHOT_TAB").as_deref() { Ok("rich") => c.set_tab(Tab::Rich), _ => {} }
     if let Ok(needle) = std::env::var("SNAPSHOT_SCROLL_TO") { c.scroll_rich_to(&needle); }
+    if std::env::var_os("SNAPSHOT_GRID_RECTS").is_some() {
+        // per row: the left edge of each column's cell and its width, to see whether the columns line up from row to row
+        let mut rows: std::collections::BTreeMap<isize, Vec<(isize, isize, f64, f64)>> = Default::default();
+        for (r, col, cs, x, w) in c.rich_cell_rects_for_test() { rows.entry(r).or_default().push((col, cs, x, w)); }
+        for (r, cells) in rows.iter().take(14) { println!("ROW {r}: {}", cells.iter().map(|(c, cs, x, w)| format!("c{c}{}@{x:.1}+{w:.1}", if *cs > 1 { format!("x{cs}") } else { String::new() })).collect::<Vec<_>>().join(" ")); }
+    }
     if std::env::var_os("SNAPSHOT_IMAGES").is_some() { c.show_images_for_test(); }
     // SNAPSHOT_MANAGE=<account id>: the Manage Folders window of that account instead of the main window
     let manage = std::env::var("SNAPSHOT_MANAGE").ok().map(|id| manage_for(c, &id).unwrap_or_else(|e| panic!("manage window: {e}")));
@@ -402,7 +408,7 @@ pub fn fixture(st: &Store) {
     let table = "<p>Dear team,</p><table border=\"1\"><tr><th>Customer</th><th>Code</th><th>Limit</th><th>Balance</th><th>Available</th></tr><tr><td>20076</td><td>Q421</td><td>70,000,000</td><td>31,276,951</td><td>38,723,049</td></tr><tr><td>20077</td><td>B07</td><td>10,000</td><td></td><td>5,000</td></tr></table><p>Regards</p>";
     st.ingest(format!("From: report@example.com\r\nTo: me@example.com\r\nSubject: Table test\r\nDate: Mon, 01 Jan 2029 10:00:00 +0000\r\nMessage-ID: <tbl1@x>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{table}\r\n").as_bytes(), "INBOX").unwrap();
     // data tables drawn as real cells (suite `tablecells`): a header with Thai SARA AM, a banner span, a link, a number column, a merged cell; and one too wide for the pane
-    let cells_html = "<p>Intro paragraph before the table.</p><table border=\"1\"><tr><th>จำนวนเงิน</th><th>Item</th><th>Amount</th></tr><tr><td colspan=\"3\"><b>Banner row</b></td></tr><tr><td>A1</td><td><a href=\"https://example.com/i\">Oil filter</a></td><td>1,250</td></tr><tr><td>A2</td><td>Brake pad</td><td>33.5</td></tr><tr><td rowspan=\"2\">Merged</td><td>x</td><td>7</td></tr><tr><td>y</td><td>8</td></tr></table><p>ทำ text after the table.</p>";
+    let cells_html = "<p>Intro paragraph before the table.</p><table border=\"1\"><tr><th>จำนวนเงิน</th><th>Item</th><th>Amount</th></tr><tr><td colspan=\"2\"><b>Banner row</b></td><td>5</td></tr><tr><td>A1</td><td><a href=\"https://example.com/i\">Oil filter</a></td><td>1,250</td></tr><tr><td>A2</td><td>Brake pad</td><td>33.5</td></tr><tr><td rowspan=\"2\">Merged</td><td>x</td><td>7</td></tr><tr><td>y</td><td>8</td></tr></table><p>ทำ text after the table.</p>";
     st.ingest(format!("From: report@example.com\r\nTo: me@example.com\r\nSubject: Cells test\r\nDate: Tue, 02 Jan 2029 10:00:00 +0000\r\nMessage-ID: <cells1@x>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{cells_html}\r\n").as_bytes(), "INBOX").unwrap();
     let wide_rows: String = (0..3).map(|r| format!("<tr>{}</tr>", (0..12).map(|c| format!("<td>Column-{c}-row-{r}</td>")).collect::<String>())).collect();
     let wide_html = format!("<p>Ordinary text above a very wide table, long enough that it needs more than one line in a narrow pane, so that wrapping at the pane width and not at the width of the table can be seen.</p><table border=\"1\">{wide_rows}</table><p>After.</p>");
@@ -1644,11 +1650,20 @@ pub fn tablecell_checks(c: &Controller, check: &mut dyn FnMut(&str, bool, String
     let (Some(row), Some(wide)) = (find("Cells test"), find("Wide cells test")) else { crate::prep::set_grid_tables(false); return check("tablecells: fixtures present", false, String::new()) };
     select(c.list(), row);
     let cells = c.rich_cells_for_test();
-    check("tablecells: every cell of the table is a paragraph in a table block (3 + 1 + 3 + 3 + 3 + 2)", cells.len() == 15, format!("{}", cells.len()));
-    check("tablecells: the header row has three cells and the banner spans all three columns",
-        cells.iter().filter(|x| x.0 == 0).count() == 3 && cells.iter().any(|x| x.0 == 1 && x.2 == 0 && x.3 == 3), format!("{cells:?}"));
+    check("tablecells: every cell of the table is a paragraph in a table block (3 + 2 + 3 + 3 + 3 + 2)", cells.len() == 16, format!("{}", cells.len()));
+    check("tablecells: the header row has three cells and the banner spans two columns with a cell after it",
+        cells.iter().filter(|x| x.0 == 0).count() == 3 && cells.iter().any(|x| x.0 == 1 && x.2 == 0 && x.3 == 2) && cells.iter().any(|x| x.0 == 1 && x.2 == 2), format!("{cells:?}"));
     check("tablecells: the merged cell spans two rows", cells.iter().any(|x| x.0 == 4 && x.1 == 2 && x.2 == 0), format!("{cells:?}"));
     check("tablecells: no row has cells drawn on top of one another (a measured layout of every row)", c.rich_stacked_rows_for_test() == 0, format!("{}", c.rich_stacked_rows_for_test()));
+    // the column lines: a cell that starts in a column starts at the same x in every row (a spanning cell used to come out a point narrow,
+    // and every column line after it in that row sat a pixel off from the other rows)
+    let rects = c.rich_cell_rects_for_test();
+    let mut worst = 0.0f64;
+    for col in 0..3isize {
+        let xs: Vec<f64> = rects.iter().filter(|r| r.1 == col).map(|r| r.3).collect();
+        if let (Some(lo), Some(hi)) = (xs.iter().cloned().reduce(f64::min), xs.iter().cloned().reduce(f64::max)) { worst = worst.max(hi - lo); }
+    }
+    check("tablecells: the column lines line up from row to row, also after a cell that spans columns", !rects.is_empty() && worst < 0.6, format!("worst difference {worst:.2} pt over {} cells", rects.len()));
     let t = c.rich_string();
     check("tablecells: SARA AM is two characters inside the table and stays one outside it",
         t.contains("\u{0E4D}\u{0E32}") && !t.contains("จำนวน") && t.contains("ทำ text after"), String::new());
@@ -1664,6 +1679,12 @@ pub fn tablecell_checks(c: &Controller, check: &mut dyn FnMut(&str, bool, String
     check("tablecells: a table wider than the pane makes the text container wider and the pane scrolls sideways", w.0 > pane + 50.0 && !w.1 && w.2, format!("pane {pane:.0} container {:.0} tracks {} scroller {}", w.0, w.1, w.2));
     let tail = c.rich_para_for_test("Ordinary text above").map(|p| p.1).unwrap_or(0.0);
     check("tablecells: the text around the table still wraps at the pane width (negative tail indent)", (tail + (w.0 - pane)).abs() < 1.0, format!("tail {tail:.0}, container - pane {:.0}", w.0 - pane));
+    // the table is never wider than the container made for it (a cell whose text is narrower than its column shrinks to the text, so it
+    // may come out narrower)
+    let rects = c.rich_cell_rects_for_test();
+    let left = rects.iter().map(|r| r.3).fold(f64::MAX, f64::min) - 4.5;
+    let right = rects.iter().map(|r| r.3 + r.4).fold(0.0, f64::max) + 4.5;
+    check("tablecells: the wide table is not wider than planned", !rects.is_empty() && right - left <= w.0 + 1.0, format!("table {:.1} pt, container {:.1} pt", right - left, w.0));
     check("tablecells: the wide table has all 36 cells and none stacked", c.rich_cells_for_test().len() == 36 && c.rich_stacked_rows_for_test() == 0, format!("{} cells, {} stacked", c.rich_cells_for_test().len(), c.rich_stacked_rows_for_test()));
 
     // the next message is an ordinary one: the view is as before
