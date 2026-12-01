@@ -120,6 +120,8 @@ pub struct Ivars {
     segments: OnceCell<Retained<NSSegmentedControl>>,
     text_scroll: OnceCell<Retained<NSScrollView>>,
     rich_scroll: OnceCell<Retained<NSScrollView>>,
+    /// The Rich text container is wider than the pane (a table scrolls sideways); reset when the next message is shown.
+    rich_wide: std::cell::Cell<bool>,
     rich: OnceCell<Retained<NSTextView>>,
     images_btn: OnceCell<Retained<NSButton>>,
     look_btn: OnceCell<Retained<NSButton>>,
@@ -182,6 +184,8 @@ pub use message_actions::{RoleAnswer, TAGS};
 mod read_state;
 #[path = "view_loader.rs"]
 mod view_loader;
+#[path = "table_grid.rs"]
+mod table_grid;
 
 define_class!(
     /// A text cell that draws its line in the vertical middle of the row. The stock cell draws it at the top of its frame, which looks high.
@@ -602,6 +606,7 @@ impl Controller {
             segments: OnceCell::new(),
             text_scroll: OnceCell::new(),
             rich_scroll: OnceCell::new(),
+            rich_wide: std::cell::Cell::new(false),
             rich: OnceCell::new(),
             images_btn: OnceCell::new(),
             look_btn: OnceCell::new(),
@@ -1053,7 +1058,9 @@ impl Controller {
     }
 
     fn text_avail_width(&self, tv: &NSTextView) -> f64 {
-        tv.frame().size.width - 2.0 * tv.textContainerInset().width - 10.0
+        // the pane, not the text view: a table wider than the pane makes the view itself wider (it scrolls sideways)
+        let w = tv.enclosingScrollView().map_or(tv.frame().size.width, |s| s.contentSize().width);
+        w - 2.0 * tv.textContainerInset().width - 10.0
     }
 
     fn apply_boost(&self, attr: &NSMutableAttributedString, range: NSRange) {
@@ -1065,8 +1072,8 @@ impl Controller {
 
     /// Headers and styled body as one attributed string, plus how many embedded (cid) images the message has.
     /// None while the background worker is still preparing the message (it shows it when done).
-    fn rich_attributed(&self, row: usize, show_images: bool) -> Option<(Retained<NSMutableAttributedString>, usize)> {
-        let empty = || (NSMutableAttributedString::initWithString(NSMutableAttributedString::alloc(), &NSString::from_str("")), 0);
+    fn rich_attributed(&self, row: usize, show_images: bool) -> Option<(Retained<NSMutableAttributedString>, usize, f64)> {
+        let empty = || (NSMutableAttributedString::initWithString(NSMutableAttributedString::alloc(), &NSString::from_str("")), 0, 0.0);
         let Some(r) = self.row_at(row) else { return Some(empty()) };
         let p = self.prepared(r.id, Kind::Rich)?;
         let Data::Rich(Some((hdr, doc0))) = &p.data else { return Some(empty()) };
@@ -1156,6 +1163,10 @@ impl Controller {
             }
         }
 
+        // data tables drawn as cells (only when the document has grids): styled before the image markers are replaced, whose edits move the ranges along
+        let avail = self.ivars().rich.get().map_or(480.0, |t| self.text_avail_width(t));
+        let container = self.apply_grids(&attr, &doc, head16, avail);
+
         // images: the text holds U+FFFC markers. Embedded ones are decoded only when asked; remote ones never load.
         let id = r.id;
         let is_cid = |s: &str| s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("cid:"));
@@ -1191,19 +1202,20 @@ impl Controller {
             attr.replaceCharactersInRange_withAttributedString(range, &replacement);
         }
         self.apply_boost(&attr, NSRange::new(0, total)); // header block included, same as Text
-        Some((attr, cid_count))
+        Some((attr, cid_count, container))
     }
 
     fn show_rich(&self, row: Option<usize>) {
         let Some(tv) = self.ivars().rich.get() else { return };
-        let (attr, images) = match row {
+        let (attr, images, container) = match row {
             Some(r) => match self.rich_attributed(r, self.ivars().show_images.get()) {
                 Some(x) => x,
                 None => { self.clear_pending_view(tv); return; }
             },
-            None => (NSMutableAttributedString::initWithString(NSMutableAttributedString::alloc(), &NSString::from_str("")), 0),
+            None => (NSMutableAttributedString::initWithString(NSMutableAttributedString::alloc(), &NSString::from_str("")), 0, 0.0),
         };
         self.align_tab_blocks(&attr, self.text_avail_width(tv));
+        self.set_rich_width(tv, container, self.text_avail_width(tv)); // a wide table scrolls sideways; any other message resets it
         if let Some(storage) = unsafe { tv.textStorage() } { storage.setAttributedString(&attr); }
         tv.scrollRangeToVisible(NSRange::new(0, 0));
         self.ivars().rich_images.set(images);
@@ -1853,6 +1865,19 @@ impl Controller {
 
     // test hooks
     // ---- Rich tab test helpers
+    /// Scroll the Rich view so the first occurrence of `needle` is visible (snapshots of tables far down a message).
+    pub fn scroll_rich_to(&self, needle: &str) {
+        let (Some(tv), Some(i)) = (self.ivars().rich.get(), self.rich_index_of(needle)) else { return };
+        // SAFETY: the layout manager and container belong to this view; the range is inside the text.
+        unsafe {
+            let (Some(lm), Some(cont)) = (tv.layoutManager(), tv.textContainer()) else { return };
+            lm.ensureLayoutForTextContainer(&cont); // positions are lazy: lay everything out first
+            let g = lm.glyphRangeForCharacterRange_actualCharacterRange(NSRange::new(i, 1), std::ptr::null_mut());
+            let r = lm.boundingRectForGlyphRange_inTextContainer(g, &cont);
+            tv.scrollPoint(NSPoint::new(0.0, (r.origin.y - 30.0).max(0.0)));
+        }
+    }
+
     pub fn rich_string(&self) -> String { self.ivars().rich.get().map(|t| t.string().to_string()).unwrap_or_default() }
 
     fn rich_index_of(&self, needle: &str) -> Option<usize> {

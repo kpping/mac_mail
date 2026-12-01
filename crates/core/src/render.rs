@@ -111,8 +111,11 @@ pub fn message_tables(raw: &[u8]) -> Vec<crate::html_text::TableData> {
 pub const IMAGE_CAP: usize = 8 * 1024 * 1024;
 
 /// The document the Rich tab shows: the HTML if there is any (styled), otherwise the plain text as one style.
-pub fn rich_body(raw: &[u8]) -> crate::html_text::RichDoc {
-    use crate::html_text::{html_to_rich, RichDoc, Run, Style};
+pub fn rich_body(raw: &[u8]) -> crate::html_text::RichDoc { rich_body_with(raw, crate::html_text::RichOptions::default()) }
+
+/// As `rich_body`, with options (data tables as real cells).
+pub fn rich_body_with(raw: &[u8], opts: crate::html_text::RichOptions) -> crate::html_text::RichDoc {
+    use crate::html_text::{html_to_rich_with, RichDoc, Run, Style};
     let Some(m) = MessageParser::default().parse(raw) else { return RichDoc::default() };
     let join = |idx: &[u32], want_html: bool| -> String {
         idx.iter().filter_map(|&i| match (&m.parts[i as usize].body, want_html) {
@@ -123,7 +126,7 @@ pub fn rich_body(raw: &[u8]) -> crate::html_text::RichDoc {
     };
     let html = join(&m.html_body, true);
     if !html.trim().is_empty() {
-        let doc = html_to_rich(&html);
+        let doc = html_to_rich_with(&html, opts);
         if !doc.text.trim().is_empty() { return doc; }
     }
     let plain = join(&m.text_body, false);

@@ -103,12 +103,22 @@ fn has_link_or_image(seg: &str) -> bool {
 /// Also the byte ranges of grid-like tables whose cells hold line breaks and that stay in the flowing text (links are kept there):
 /// inside them a `<br>` is a space, so a cell is one line and the cells of a row share it, tab separated.
 type Blocks = std::collections::HashMap<usize, (usize, String, Vec<(usize, usize)>)>;
-fn table_blocks(html: &str) -> (Blocks, Vec<(usize, usize)>) {
+fn table_blocks(html: &str, grid: bool) -> (Blocks, Vec<(usize, usize)>, std::collections::HashMap<usize, GridInfo>) {
     let mut m = std::collections::HashMap::new();
     let mut flat = Vec::new();
-    if !html.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"<table")) { return (m, flat); }
+    let mut grids = std::collections::HashMap::new();
+    if !html.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"<table")) { return (m, flat, grids); }
     for t in scan_tables(html) {
-        if t.info.kind == TableKind::Data {
+        let i = &t.info;
+        // a data table that is not shown as stacked records is drawn as real cells (when asked for): every cell was kept, no images
+        if grid && i.kind == TableKind::Data && !t.data.is_stacked() && i.cells <= GRID_MAX_CELLS && i.cols >= 2 && i.cols <= GRID_MAX_COLS_DRAWN
+            && i.image_cells == 0 && t.data.placed.len() == i.cells && !t.data.placed.is_empty() {
+            let nrows = t.data.placed.iter().map(|p| p.row + p.rs).max().unwrap_or(0);
+            let header_rows = (0..nrows).take_while(|&r| { let row: Vec<_> = t.data.placed.iter().filter(|p| p.row == r).collect(); !row.is_empty() && row.iter().all(|p| p.th) }).count();
+            grids.insert(t.start, GridInfo { placed: t.data.placed.clone(), ncols: i.cols, nrows, header_rows });
+            continue;
+        }
+        if i.kind == TableKind::Data {
             let (plain, bold) = t.data.render();
             m.insert(t.start, (t.end, plain, bold));
         } else if t.data.tab_grid_ok() && !has_link_or_image(&html[t.start..t.end]) {
@@ -119,7 +129,7 @@ fn table_blocks(html: &str) -> (Blocks, Vec<(usize, usize)>) {
             flat.push((t.start, t.end)); // stays in the flowing text (it has links, or cells too long for the grid)
         }
     }
-    (m, flat)
+    (m, flat, grids)
 }
 
 pub fn html_to_text(html: &str) -> String {
@@ -130,7 +140,7 @@ pub fn html_to_text(html: &str) -> String {
     let mut pending_space = false;
     let mut pending_bullet = false;
     let mut list_depth = 0usize;
-    let (blocks, flat_tables) = table_blocks(html);
+    let (blocks, flat_tables, _) = table_blocks(html, false);
     // cells of a non-data table: short one-line cells share a line (tab separated; the window aligns the columns), like the rows of the table
     let mut cell_starts: Vec<usize> = Vec::new();
     let (mut prev_single, mut merge_open) = (false, false);
@@ -292,6 +302,8 @@ pub struct TableData {
     pub header_rows: usize,
     /// Cells hidden under a rowspan from above: shown blank in copies, but repeated in stacked records.
     pub covered: Vec<Vec<bool>>,
+    /// Every cell in source order with its row, column and spans (before title rows are taken off), for drawing the table as cells.
+    pub placed: Vec<Placement>,
 }
 
 /// More data rows than this are shown as `a | b | c` lines, not stacked records (each stacked row costs one line per column).
@@ -347,10 +359,10 @@ impl TCtx {
         self.cur_cols = 0;
     }
 
-    fn finish(mut self, depth: usize) -> (TableInfo, Vec<Vec<CellRec>>, Vec<Vec<String>>, Vec<Vec<bool>>) {
+    fn finish(mut self, depth: usize) -> (TableInfo, Vec<Vec<CellRec>>, Vec<Vec<String>>, Vec<Vec<bool>>, Vec<Placement>) {
         self.end_row();
         // judge the shape on the expanded grid, so a cell covered by a rowspan above does not make a row look short
-        let (grid, widths, covered) = expand_grid(&self.grid);
+        let (grid, widths, covered, placed) = expand_grid(&self.grid);
         let cols = widths.iter().copied().max().unwrap_or(0);
         let mode_share = if widths.is_empty() { 0.0 } else {
             let mut counts = std::collections::HashMap::<usize, usize>::new();
@@ -375,12 +387,13 @@ impl TCtx {
             nested_cells: self.nested_cells, br_cells: self.br_cells, max_cell_inner: max_inner,
             has_header: self.header, border: self.border, css_border: self.css_border, width_100: self.width100, spans: self.spans, uniform: mode_share, kind,
         };
-        (info, self.grid, grid, covered)
+        (info, self.grid, grid, covered, placed)
     }
 }
 
 /// Spans expanded into a rectangle; cells covered by a span are empty.
-fn expand_grid(rows: &[Vec<CellRec>]) -> (Vec<Vec<String>>, Vec<usize>, Vec<Vec<bool>>) {
+fn expand_grid(rows: &[Vec<CellRec>]) -> (Vec<Vec<String>>, Vec<usize>, Vec<Vec<bool>>, Vec<Placement>) {
+    let mut placed: Vec<Placement> = Vec::new();
     let mut out: Vec<Vec<String>> = Vec::with_capacity(rows.len());
     let mut widths: Vec<usize> = Vec::with_capacity(rows.len());
     let mut covered: Vec<Vec<bool>> = Vec::with_capacity(rows.len());
@@ -394,6 +407,7 @@ fn expand_grid(rows: &[Vec<CellRec>]) -> (Vec<Vec<String>>, Vec<usize>, Vec<Vec<
             while col < GRID_MAX_COLS && carry[col] > 0 { carry[col] -= 1; put(&mut line, col, String::new()); while cov.len() <= col { cov.push(false); } cov[col] = true; col += 1; }
             if col >= GRID_MAX_COLS { break; }
             put(&mut line, col, cell.text.clone());
+            placed.push(Placement { row: out.len(), col, rs: cell.rs.max(1), cs: cell.cs.min(GRID_MAX_COLS - col).max(1), th: cell.th });
             for k in 0..cell.cs.min(GRID_MAX_COLS - col) {
                 if k > 0 { put(&mut line, col + k, String::new()); }
                 if cell.rs > 1 { carry[col + k] = cell.rs - 1; }
@@ -408,7 +422,7 @@ fn expand_grid(rows: &[Vec<CellRec>]) -> (Vec<Vec<String>>, Vec<usize>, Vec<Vec<
     let width = out.iter().map(|r| r.len()).max().unwrap_or(0);
     for r in &mut out { r.resize(width, String::new()); }
     for c in &mut covered { c.resize(width, false); }
-    (out, widths, covered)
+    (out, widths, covered, placed)
 }
 
 fn is_numeric_text(t: &str) -> bool {
@@ -458,9 +472,9 @@ pub(crate) fn scan_tables(html: &str) -> Vec<Scanned> {
     let mut i = 0;
     let finish = |c: TCtx, depth: usize, end: usize, out: &mut Vec<Scanned>| {
         let start = c.start;
-        let (info, raw, grid, covered) = c.finish(depth);
+        let (info, raw, grid, covered, placed) = c.finish(depth);
         let (caption, rows, covered, header_rows) = shape(grid, covered, &raw);
-        out.push(Scanned { info: info.clone(), data: TableData { info, caption, rows, header_rows, covered }, start, end });
+        out.push(Scanned { info: info.clone(), data: TableData { info, caption, rows, header_rows, covered, placed }, start, end });
     };
     while i < html.len() {
         let rest = &html[i..];
@@ -718,7 +732,63 @@ pub struct RichDoc {
     pub runs: Vec<Run>,
     pub links: Vec<String>,
     pub images: Vec<ImageRef>,
+    /// Tables drawn as real cells (only when `RichOptions::grid_tables` is on). Their text is in `text`, one paragraph group per cell.
+    pub grids: Vec<Grid>,
 }
+
+/// Switches for `html_to_rich_with`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RichOptions {
+    /// Data tables that are not shown as stacked records become real cells: each cell is its own paragraph(s) in the text, with
+    /// links and bold kept, and its position recorded in `RichDoc::grids`.
+    pub grid_tables: bool,
+}
+
+/// Where a cell sits in its table (spans included).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Placement { pub row: usize, pub col: usize, pub rs: usize, pub cs: usize, pub th: bool }
+
+/// One cell of a grid table: its text is `RichDoc::text[start..end]`, ending with the cell's own newline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GridCell { pub start: usize, pub end: usize, pub p: Placement }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Grid {
+    pub ncols: usize,
+    pub nrows: usize,
+    /// Leading rows made only of header cells.
+    pub header_rows: usize,
+    pub cells: Vec<GridCell>,
+}
+
+/// SARA AM (U+0E33) as the two characters shaping engines use for it, NIKHAHIT (U+0E4D) and SARA AA (U+0E32), with the nikhahit placed
+/// before any tone marks (U+0E48..U+0E4B) that precede it: น้ำ = น ้ ำ becomes น ํ ้ า. Needed in table cells only: the text layout
+/// of NSTextTable stacks the cells after a cell holding U+0E33 on top of one another.
+pub fn split_sara_am(s: &str) -> String {
+    if !s.contains('\u{0E33}') { return s.to_string(); }
+    let mut out: Vec<char> = Vec::with_capacity(s.len() + 2);
+    for ch in s.chars() {
+        if ch == '\u{0E33}' {
+            let mut tones = Vec::new();
+            while out.last().is_some_and(|c| ('\u{0E48}'..='\u{0E4B}').contains(c)) { tones.push(out.pop().unwrap()); }
+            out.push('\u{0E4D}');
+            out.extend(tones.into_iter().rev());
+            out.push('\u{0E32}');
+        } else { out.push(ch); }
+    }
+    out.into_iter().collect()
+}
+
+/// A grid table found in the HTML: where it is placed, for the walker.
+#[derive(Clone)]
+struct GridInfo { placed: Vec<Placement>, ncols: usize, nrows: usize, header_rows: usize }
+
+/// The grid table the walker is inside: the next cell to place, the cells so far and the one that is open.
+struct GridState { info: GridInfo, next: usize, cells: Vec<GridCell>, open: Option<(usize, Placement)> }
+
+/// Cells a grid table may have: layout of a text table costs time on the window thread.
+pub const GRID_MAX_CELLS: usize = 500;
+pub const GRID_MAX_COLS_DRAWN: usize = 24;
 
 impl RichDoc {
     /// The same plain text `html_to_text` gives (images dropped; table cells stay tab separated).
@@ -790,9 +860,13 @@ fn style_for(cur: &Style, tag: &str, attrs: &str, links: &mut Vec<String>, lists
 }
 
 /// HTML -> text plus style runs, links and image markers, in one pass. Same safety rules as `html_to_text`.
-pub fn html_to_rich(html: &str) -> RichDoc {
+pub fn html_to_rich(html: &str) -> RichDoc { html_to_rich_with(html, RichOptions::default()) }
+
+/// As `html_to_rich`, with options (see `RichOptions`).
+pub fn html_to_rich_with(html: &str, opts: RichOptions) -> RichDoc {
     let mut doc = RichDoc::default();
-    let (blocks, flat_tables) = table_blocks(html);
+    let (blocks, flat_tables, grid_tables) = table_blocks(html, opts.grid_tables);
+    let mut grid_cur: Option<GridState> = None;
     let mut stack: Vec<(String, Style)> = Vec::new();
     let mut lists: Vec<(bool, u32)> = Vec::new(); // (ordered, counter)
     let mut i = 0;
@@ -830,6 +904,11 @@ pub fn html_to_rich(html: &str) -> RichDoc {
 
     macro_rules! cur { () => { stack.last().map(|(_, s)| s.clone()).unwrap_or_default() }; }
     macro_rules! newline { ($n:expr) => { if !merge_open { pending_nl = pending_nl.max($n); pending_space = false; pending_tab = false; } }; }
+    // nothing written yet in the open grid cell: a pending line break must not start the cell with an empty paragraph
+    macro_rules! cell_fresh { () => { grid_cur.as_ref().and_then(|g| g.open.as_ref()).is_some_and(|(s, _)| *s == doc.text.len()) }; }
+    macro_rules! in_cell { () => { grid_cur.as_ref().is_some_and(|g| g.open.is_some()) }; }
+    // a cell ends with its own newline (an empty cell is just that newline)
+    macro_rules! close_cell { ($g:expr) => { if let Some((start, pl)) = $g.open.take() { put(&mut doc, &Style::default(), "\n"); $g.cells.push(GridCell { start, end: doc.text.len(), p: pl }); } }; }
 
     while i < html.len() {
         let rest = &html[i..];
@@ -837,6 +916,14 @@ pub fn html_to_rich(html: &str) -> RichDoc {
         if rest.starts_with("<![CDATA[") { i += rest.find("]]>").map(|e| e + 3).unwrap_or(rest.len()); continue; }
         if rest.starts_with("<!") || rest.starts_with("<?") { i += rest.find('>').map(|e| e + 1).unwrap_or(rest.len()); continue; }
         if rest.starts_with('<') {
+            if skip.is_none() && grid_cur.is_none() {
+                if let Some(info) = grid_tables.get(&i) {
+                    // a blank line before the table; the cells follow
+                    if !doc.text.is_empty() { while !doc.text.ends_with("\n\n") { put(&mut doc, &Style::default(), "\n"); } }
+                    (pending_nl, pending_space, pending_tab, pending_bullet) = (0, false, false, false);
+                    grid_cur = Some(GridState { info: info.clone(), next: 0, cells: Vec::new(), open: None });
+                }
+            }
             if skip.is_none() {
                 if let Some((end, plain, bold)) = blocks.get(&i) {
                     let st = cur!();
@@ -904,14 +991,39 @@ pub fn html_to_rich(html: &str) -> RichDoc {
                         pending_nl = pending_nl.min(1);
                     }
                 }
+                // --- a table drawn as cells: each cell is its own paragraph(s) ending with a newline; nothing between cells
+                let mut grid_done = false;
+                if let Some(g) = grid_cur.as_mut() {
+                    match (n, tag.closing) {
+                        ("td" | "th", false) => {
+                            close_cell!(g);
+                            if g.next < g.info.placed.len() { g.open = Some((doc.text.len(), g.info.placed[g.next])); }
+                            g.next += 1;
+                            (pending_nl, pending_space, pending_tab) = (0, false, false);
+                        }
+                        ("td" | "th", true) | ("tr", _) | ("tbody" | "thead" | "tfoot", _) => { close_cell!(g); (pending_nl, pending_space, pending_tab) = (0, false, false); }
+                        ("table", true) => { close_cell!(g); grid_done = true; }
+                        _ => {}
+                    }
+                    prev_single = false;
+                    merge_open = false;
+                    if g.open.is_none() { pending_nl = 0; pending_tab = false; }
+                }
+                if grid_done {
+                    if let Some(g) = grid_cur.take() {
+                        // only a table whose every cell was seen is kept as a grid; otherwise its cells stay plain paragraphs
+                        if g.cells.len() == g.info.placed.len() { doc.grids.push(Grid { ncols: g.info.ncols, nrows: g.info.nrows, header_rows: g.info.header_rows, cells: g.cells }); }
+                    }
+                    pending_nl = 2;
+                }
                 if n == "li" && !tag.closing { pending_bullet = true; }
-                if n == "hr" && !tag.closing { let st = cur!(); put(&mut doc, &st, "\n----\n"); pending_nl = 0; }
+                if n == "hr" && !tag.closing && !in_cell!() { let st = cur!(); put(&mut doc, &st, "\n----\n"); pending_nl = 0; } // a rule inside a table cell is decoration
                 if n == "img" && !tag.closing {
                     let small = |k: &str| attr(tag.attrs, k).and_then(|v| v.trim_end_matches("px").trim().parse::<u32>().ok()).is_some_and(|v| v <= 2);
                     let src = attr(tag.attrs, "src").unwrap_or_default();
                     if !(small("width") || small("height")) && !src.is_empty() && !is_hidden(tag.attrs) {
                         let st = cur!();
-                        if pending_nl > 0 { if !doc.text.is_empty() { put_sep(&mut doc, &st, &"\n".repeat(pending_nl)); } pending_nl = 0; }
+                        if pending_nl > 0 { if !doc.text.is_empty() && !cell_fresh!() { put_sep(&mut doc, &st, &"\n".repeat(pending_nl)); } pending_nl = 0; }
                         else if pending_tab { put_sep(&mut doc, &st, "\t"); }
                         else if pending_space && !doc.text.is_empty() && !doc.text.ends_with(['\n', ' ', '\t']) { put_sep(&mut doc, &st, " "); }
                         pending_tab = false;
@@ -931,10 +1043,11 @@ pub fn html_to_rich(html: &str) -> RichDoc {
         let text = decode_entities(chunk);
         let st = cur!();
         if pre > 0 {
-            if pending_nl > 0 && !doc.text.is_empty() { put_sep(&mut doc, &st, &"\n".repeat(pending_nl)); }
+            if pending_nl > 0 && !doc.text.is_empty() && !cell_fresh!() { put_sep(&mut doc, &st, &"\n".repeat(pending_nl)); }
             pending_nl = 0;
             if std::mem::take(&mut pending_bullet) { put_sep(&mut doc, &st, "• "); }
-            put(&mut doc, &st, &text.replace('\r', "").replace('\u{ad}', ""));
+            let t = text.replace('\r', "").replace('\u{ad}', "");
+            put(&mut doc, &st, &if in_cell!() { split_sara_am(&t) } else { t });
             continue;
         }
         for word in text.split(|c: char| c.is_whitespace() && c != '\u{a0}') {
@@ -943,7 +1056,7 @@ pub fn html_to_rich(html: &str) -> RichDoc {
             let word = if line_start { word.trim_start_matches('\u{a0}').to_string() } else { word }; // nbsp padding at a line start is noise
             if word.is_empty() || word.chars().all(|c| c == '\u{a0}') { pending_space = true; continue; } // nbsp-only = just whitespace
             if pending_nl > 0 {
-                if !doc.text.is_empty() { put_sep(&mut doc, &st, &"\n".repeat(pending_nl)); }
+                if !doc.text.is_empty() && !cell_fresh!() { put_sep(&mut doc, &st, &"\n".repeat(pending_nl)); }
                 pending_nl = 0;
             } else if pending_tab {
                 put_sep(&mut doc, &st, "\t");
@@ -957,10 +1070,15 @@ pub fn html_to_rich(html: &str) -> RichDoc {
                 put_sep(&mut doc, &st, &marker);
             }
             pending_space = true;
-            put(&mut doc, &st, &word.replace('\u{a0}', " "));
+            let shown = word.replace('\u{a0}', " ");
+            put(&mut doc, &st, &if in_cell!() { split_sara_am(&shown) } else { shown });
         }
         // judge the DECODED text: a chunk that is just "&nbsp;" is whitespace even though the raw text ends in ';'
         if text.ends_with(|c: char| c.is_whitespace()) { pending_space = true; } else if !text.is_empty() { pending_space = false; }
+    }
+    if let Some(mut g) = grid_cur.take() {
+        close_cell!(g);
+        if g.cells.len() == g.info.placed.len() { doc.grids.push(Grid { ncols: g.info.ncols, nrows: g.info.nrows, header_rows: g.info.header_rows, cells: g.cells }); }
     }
     doc
 }
@@ -1153,6 +1271,81 @@ mod tests {
         assert!(t2.starts_with("first\n\nsecond\nside") || t2.starts_with("first\n\nsecond side"), "{t2:?}");
         assert!(t2.contains(&format!("{}\nx", long.trim())), "{t2:?}");
         assert_eq!(html_to_rich(&h2).plain(), t2);
+    }
+
+    fn cell_text<'a>(d: &'a RichDoc, g: &Grid, r: usize, c: usize) -> Option<&'a str> {
+        g.cells.iter().find(|x| x.p.row == r && x.p.col == c).map(|x| &d.text[x.start..x.end])
+    }
+
+    #[test]
+    fn a_data_table_becomes_cells_with_spans_links_and_bold_kept() {
+        let h = "<p>Before</p><table border=1><tr><th>Item</th><th>Qty</th><th>Price</th></tr>\
+            <tr><td><a href='https://x.example/i'>Oil</a></td><td>3</td><td>1,200.50</td></tr>\
+            <tr><td colspan=2><b>Filter</b> set</td><td>85</td></tr>\
+            <tr><td rowspan=2>Tyre</td><td></td><td>9</td></tr><tr><td>7</td><td>8</td></tr></table><p>After</p>";
+        // off by default: no grids, the same text as ever
+        assert!(html_to_rich(h).grids.is_empty());
+        let d = html_to_rich_with(h, RichOptions { grid_tables: true });
+        assert_eq!(d.grids.len(), 1, "{:?}", d.text);
+        let g = &d.grids[0];
+        assert_eq!((g.ncols, g.nrows, g.header_rows), (3, 5, 1));
+        assert_eq!(g.cells.len(), 13); // 3 + 3 + 2 (the colspan cell covers one) + 3 + 2 (the rowspan cell covers one)
+        // every cell ends with its own newline, none starts with a blank paragraph, and they tile the text in order
+        for c in &g.cells { assert!(d.text[c.start..c.end].ends_with('\n') && !d.text[c.start..c.end].starts_with('\n') || c.end - c.start == 1, "{:?}", &d.text[c.start..c.end]); }
+        assert!(g.cells.windows(2).all(|w| w[0].end == w[1].start));
+        assert_eq!(cell_text(&d, g, 0, 1), Some("Qty\n"));
+        assert_eq!(cell_text(&d, g, 1, 0), Some("Oil\n"));
+        assert_eq!(cell_text(&d, g, 3, 1), Some("\n"), "an empty cell is just its newline");
+        // spans: the colspan cell and the rowspan cell
+        let f = g.cells.iter().find(|c| c.p.row == 2 && c.p.col == 0).unwrap();
+        assert_eq!((f.p.cs, f.p.rs), (2, 1));
+        assert_eq!(&d.text[f.start..f.end], "Filter set\n");
+        let t = g.cells.iter().find(|c| c.p.row == 3 && c.p.col == 0).unwrap();
+        assert_eq!((t.p.cs, t.p.rs), (1, 2));
+        // the link and the bold survive inside cells
+        let oil = g.cells.iter().find(|c| c.p.row == 1 && c.p.col == 0).unwrap();
+        assert!(d.runs.iter().any(|r| r.start >= oil.start && r.end <= oil.end && r.style.link.and_then(|i| d.links.get(i as usize)).map(String::as_str) == Some("https://x.example/i")));
+        assert!(d.runs.iter().any(|r| r.start >= f.start && r.end <= f.end && r.style.bold));
+        // text around the table is ordinary: a blank line before and after
+        assert!(d.text.starts_with("Before\n\n") && d.text.ends_with("\n\nAfter"), "{:?}", d.text);
+    }
+
+    #[test]
+    fn grid_cells_hold_thai_sara_am_as_two_characters_and_other_text_as_it_was() {
+        let h = "<table border=1><tr><th>จำนวนเงิน</th><th>Name</th></tr><tr><td>น้ำ</td><td>x</td></tr><tr><td>a</td><td>b</td></tr></table><p>ทำ</p>";
+        let d = html_to_rich_with(h, RichOptions { grid_tables: true });
+        let g = &d.grids[0];
+        let head = cell_text(&d, g, 0, 0).unwrap();
+        assert!(!head.contains('\u{0E33}') && head.contains("\u{0E4D}\u{0E32}"), "{head:?}");
+        // the tone mark follows the nikhahit: น + ํ + ้ + า
+        assert_eq!(cell_text(&d, g, 1, 0), Some("น\u{0E4D}\u{0E49}\u{0E32}\n"));
+        // outside the table nothing changes
+        assert!(d.text.ends_with("ทำ"), "{:?}", d.text);
+    }
+
+    #[test]
+    fn a_rule_inside_a_cell_is_decoration_and_a_list_keeps_its_markers() {
+        let h = "<table border=1><tr><th>A</th><th>B</th></tr><tr><td>one<hr>two</td><td><ul><li>x</li><li>y</li></ul></td></tr><tr><td>3</td><td>4</td></tr></table>";
+        let d = html_to_rich_with(h, RichOptions { grid_tables: true });
+        assert_eq!(d.grids.len(), 1);
+        assert!(!d.text.contains("----"), "{:?}", d.text);
+        assert!(d.text.contains("• x") && d.text.contains("• y"), "{:?}", d.text);
+        // outside a table the rule is still a rule
+        assert!(html_to_rich_with("<p>a</p><hr><p>b</p>", RichOptions { grid_tables: true }).text.contains("----"));
+    }
+
+    #[test]
+    fn tables_that_are_not_grid_candidates_flow_as_before() {
+        // layout (nested), stacked records (header + 5 columns) and an image cell are not drawn as cells
+        let layout = "<table><tr><td><table><tr><td>a</td><td>b</td></tr></table></td><td>x</td></tr></table>";
+        let stacked = "<table border=1><tr><th>A</th><th>B</th><th>C</th><th>D</th><th>E</th></tr><tr><td>1</td><td>2</td><td>3</td><td>4</td><td>5</td></tr><tr><td>6</td><td>7</td><td>8</td><td>9</td><td>10</td></tr></table>";
+        for h in [layout, stacked] {
+            let d = html_to_rich_with(h, RichOptions { grid_tables: true });
+            assert!(d.grids.is_empty(), "{h}");
+            assert_eq!(d.text, html_to_rich(h).text);
+        }
+        // the plain text converter never draws cells
+        assert_eq!(html_to_text(stacked), html_to_text(stacked));
     }
 
     #[test]

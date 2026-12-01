@@ -17,6 +17,14 @@ pub enum Data {
 #[derive(Debug)]
 pub struct Prepared { pub id: i64, pub kind: Kind, pub data: Data, pub tables: Vec<TableData> }
 
+/// Data tables as real cells in the Rich tab (NSTextTable). Off unless `MMAIL_TABLE_GRID` is set: see DEVLOG, "Tables as cells".
+pub fn grid_tables() -> bool { GRID_TABLES.load(std::sync::atomic::Ordering::Relaxed) }
+
+/// Switch the cell drawing on or off (startup reads `MMAIL_TABLE_GRID`; the self-tests turn it on for their own suite).
+pub fn set_grid_tables(on: bool) { GRID_TABLES.store(on, std::sync::atomic::Ordering::Relaxed) }
+
+static GRID_TABLES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Above this size the independent parts of one message are computed on separate threads.
 const PARALLEL_FROM: usize = 48 * 1024;
 
@@ -34,13 +42,13 @@ pub fn prepare(id: i64, kind: Kind, raw: &[u8]) -> Prepared {
             if big {
                 std::thread::scope(|s| {
                     let a = s.spawn(|| mail_core::render::render(raw));
-                    let b = s.spawn(|| mail_core::render::rich_body(raw));
+                    let b = s.spawn(|| mail_core::render::rich_body_with(raw, rich_options()));
                     let t = tables(raw);
                     let (a, b) = (a.join().ok().flatten(), b.join().ok());
                     (Data::Rich(a.zip(b)), t)
                 })
             } else {
-                (Data::Rich(mail_core::render::render(raw).map(|r| (r, mail_core::render::rich_body(raw)))), tables(raw))
+                (Data::Rich(mail_core::render::render(raw).map(|r| (r, mail_core::render::rich_body_with(raw, rich_options())))), tables(raw))
             }
         }
     };
@@ -48,6 +56,8 @@ pub fn prepare(id: i64, kind: Kind, raw: &[u8]) -> Prepared {
 }
 
 fn tables(raw: &[u8]) -> Vec<TableData> { mail_core::render::message_tables(raw) }
+
+fn rich_options() -> mail_core::html_text::RichOptions { mail_core::html_text::RichOptions { grid_tables: grid_tables() } }
 
 fn both<A: Send, B: Send>(parallel: bool, a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) {
     if !parallel { return (a(), b()); }

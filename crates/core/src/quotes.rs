@@ -239,7 +239,7 @@ pub fn compose(text: &str, h: &History, open: &[bool], prefix: Option<&str>) -> 
 pub fn compose_rich(doc: &crate::html_text::RichDoc, subject: &str, open: &[bool]) -> Option<(crate::html_text::RichDoc, Composed)> {
     let h = find_history(&doc.text, subject)?;
     let c = compose(&doc.text, &h, open, None);
-    let mut d = crate::html_text::RichDoc { text: c.text.clone(), runs: Vec::new(), links: doc.links.clone(), images: Vec::new() };
+    let mut d = crate::html_text::RichDoc { text: c.text.clone(), runs: Vec::new(), links: doc.links.clone(), images: Vec::new(), grids: Vec::new() };
     for p in &c.pieces {
         let Some((s0, e0)) = p.src else { continue };
         let map = |pos: usize| p.out.0 + (pos - s0);
@@ -248,6 +248,15 @@ pub fn compose_rich(doc: &crate::html_text::RichDoc, subject: &str, open: &[bool
             if a < b { let mut r = r.clone(); r.start = map(a); r.end = map(b); d.runs.push(r); }
         }
         for im in &doc.images { if im.at >= s0 && im.at < e0 { let mut im = im.clone(); im.at = map(im.at); d.images.push(im); } }
+        // a table moves along only when all of it lies in this piece; one cut by the folding stays as plain paragraphs
+        for g in &doc.grids {
+            let (Some(first), Some(last)) = (g.cells.first(), g.cells.last()) else { continue };
+            if first.start >= s0 && last.end <= e0 {
+                let mut g = g.clone();
+                for c in &mut g.cells { c.start = map(c.start); c.end = map(c.end); }
+                d.grids.push(g);
+            }
+        }
     }
     Some((d, c))
 }
@@ -259,6 +268,21 @@ mod tests {
     const OUTLOOK: &str = "Thanks, I will check and revert tomorrow.\n\nBest regards,\nSomchai\n\n\
         From: Malee Suksan <malee@example.com>\nSent: Tuesday, December 12, 2023 4:17 PM\nTo: Somchai <somchai@example.com>\nSubject: RE: Order 4471\n\nPlease confirm the order today.\n\n\
         From: Somchai <somchai@example.com>\nSent: Monday, December 11, 2023 9:02 AM\nTo: Malee\nCc: Boss\nSubject: Order 4471\n\nPlacing the order as discussed.";
+
+    #[test]
+    fn a_grid_table_in_the_visible_part_moves_with_the_folding_and_one_in_a_folded_part_is_dropped() {
+        use crate::html_text::{html_to_rich_with, RichOptions};
+        let table = |tag: &str| format!("<table border=1><tr><th>Item</th><th>Qty</th></tr><tr><td>{tag}</td><td>3</td></tr><tr><td>b</td><td>4</td></tr></table>");
+        let html = format!("<p>Thanks, I will check and revert tomorrow.</p>{}<p>Best regards,<br>Somchai</p><p>From: Malee Suksan &lt;malee@example.com&gt;<br>Sent: Tuesday, December 12, 2023 4:17 PM<br>To: Somchai &lt;somchai@example.com&gt;<br>Subject: RE: Order 4471</p><p>Please confirm the order today.</p>{}", table("NEWEST"), table("OLDER"));
+        let doc = html_to_rich_with(&html, RichOptions { grid_tables: true });
+        assert_eq!(doc.grids.len(), 2, "{:?}", doc.text);
+        let (d, c) = compose_rich(&doc, "RE: Order 4471", &[]).expect("a reply chain");
+        assert!(c.blocks >= 1 && !d.text.contains("OLDER"), "{:?}", d.text);
+        assert_eq!(d.grids.len(), 1, "the table in the folded part is gone");
+        let g = &d.grids[0];
+        assert!(g.cells.iter().all(|x| d.text.is_char_boundary(x.start) && d.text.is_char_boundary(x.end)));
+        assert_eq!(&d.text[g.cells[2].start..g.cells[2].end], "NEWEST\n");
+    }
 
     #[test]
     fn a_long_wrapped_recipient_list_does_not_hide_the_header_block() {
@@ -408,7 +432,7 @@ mod tests {
         let text = "ตอบรับทราบ ขอบคุณมากครับ ผมจะดำเนินการต่อ\n\nFrom: A\nSent: Mon\nSubject: S\n\nข้อความเดิม bold here\n".to_string();
         let cut = text.find("From:").unwrap();
         let bold_at = text.find("bold").unwrap();
-        let doc = RichDoc { text: text.clone(), runs: vec![Run { start: 0, end: 9, style: Style { italic: true, ..Default::default() } }, Run { start: bold_at, end: bold_at + 4, style: Style { bold: true, ..Default::default() } }], links: vec![], images: vec![ImageRef { at: bold_at - 1, src: "cid:x".into(), alt: String::new() }] };
+        let doc = RichDoc { text: text.clone(), runs: vec![Run { start: 0, end: 9, style: Style { italic: true, ..Default::default() } }, Run { start: bold_at, end: bold_at + 4, style: Style { bold: true, ..Default::default() } }], links: vec![], images: vec![ImageRef { at: bold_at - 1, src: "cid:x".into(), alt: String::new() }], grids: vec![] };
         let (closed, _) = compose_rich(&doc, "RE: S", &[]).unwrap();
         assert!(closed.runs.len() == 1 && closed.runs[0].style.italic && closed.images.is_empty() && !closed.text.contains("ข้อความเดิม") && closed.text.contains("▸ A · Mon · S"));
         let (open, comp) = compose_rich(&doc, "RE: S", &[true]).unwrap();

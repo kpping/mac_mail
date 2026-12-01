@@ -29,6 +29,7 @@ fn main() {
         if let Some(v) = a.strip_prefix("--only=") { std::env::set_var("MAIL_ONLY", v); }
         if let Some(v) = a.strip_prefix("--tab=") { std::env::set_var("MAIL_OPEN_TAB", v); }
     }
+    prep::set_grid_tables(std::env::var_os("MMAIL_TABLE_GRID").is_some()); // data tables as real cells in the Rich tab: off unless asked for
     let fixture = has("--selftest-fixture");
     let selftest = has("--selftest") || fixture;
     let snapshot = args.iter().find_map(|a| a.strip_prefix("--snapshot=")).map(String::from);

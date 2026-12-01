@@ -45,7 +45,7 @@ fn select(t: &NSTableView, row: usize) {
 pub const GROUPS: [(&str, &[&str]); 3] = [
     ("quick", &["list", "sidebar", "search", "cells"]),
     ("mail", &["list", "sidebar", "search", "cells", "tabs", "async", "columns", "refresh", "readstate", "flags", "receipt"]),
-    ("content", &["rich", "history", "view", "grid", "tables", "web", "recipients", "compose"]),
+    ("content", &["rich", "history", "view", "grid", "tables", "tablecells", "web", "recipients", "compose"]),
 ];
 
 fn only_names() -> Option<Vec<String>> {
@@ -233,7 +233,7 @@ pub fn run(c: &Controller) {
     if wants("tabs") { let t = std::time::Instant::now(); tab_checks(c, &mut check); println!("TIME tabs: {} ms", t.elapsed().as_millis()); }
     if c.store_dir().contains("mailapp-fixture") {
         type Suite = fn(&Controller, &mut dyn FnMut(&str, bool, String));
-        let suites: [(&str, Suite); 13] = [("rich", rich_checks), ("history", history_checks), ("view", view_checks), ("columns", column_checks), ("grid", grid_checks), ("recipients", recipient_checks), ("tables", table_checks), ("web", web_checks), ("refresh", refresh_checks), ("readstate", read_state_checks), ("flags", flag_checks), ("receipt", receipt_checks), ("compose", compose_checks)];
+        let suites: [(&str, Suite); 14] = [("rich", rich_checks), ("history", history_checks), ("view", view_checks), ("columns", column_checks), ("grid", grid_checks), ("recipients", recipient_checks), ("tables", table_checks), ("tablecells", tablecell_checks), ("web", web_checks), ("refresh", refresh_checks), ("readstate", read_state_checks), ("flags", flag_checks), ("receipt", receipt_checks), ("compose", compose_checks)];
         for (name, f) in suites {
             if wants(name) { let t = std::time::Instant::now(); f(c, &mut check); println!("TIME {name}: {} ms", t.elapsed().as_millis()); }
         }
@@ -356,6 +356,7 @@ pub fn snapshot(c: &Controller, path: &str) {
         if let Some(p) = p { select(c.list(), p); }
     }
     match std::env::var("SNAPSHOT_TAB").as_deref() { Ok("rich") => c.set_tab(Tab::Rich), _ => {} }
+    if let Ok(needle) = std::env::var("SNAPSHOT_SCROLL_TO") { c.scroll_rich_to(&needle); }
     if std::env::var_os("SNAPSHOT_IMAGES").is_some() { c.show_images_for_test(); }
     // SNAPSHOT_MANAGE=<account id>: the Manage Folders window of that account instead of the main window
     let manage = std::env::var("SNAPSHOT_MANAGE").ok().map(|id| manage_for(c, &id).unwrap_or_else(|e| panic!("manage window: {e}")));
@@ -400,6 +401,12 @@ pub fn fixture(st: &Store) {
     // a message with a wide data table (like the credit statements), and a layout-only one
     let table = "<p>Dear team,</p><table border=\"1\"><tr><th>Customer</th><th>Code</th><th>Limit</th><th>Balance</th><th>Available</th></tr><tr><td>20076</td><td>Q421</td><td>70,000,000</td><td>31,276,951</td><td>38,723,049</td></tr><tr><td>20077</td><td>B07</td><td>10,000</td><td></td><td>5,000</td></tr></table><p>Regards</p>";
     st.ingest(format!("From: report@example.com\r\nTo: me@example.com\r\nSubject: Table test\r\nDate: Mon, 01 Jan 2029 10:00:00 +0000\r\nMessage-ID: <tbl1@x>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{table}\r\n").as_bytes(), "INBOX").unwrap();
+    // data tables drawn as real cells (suite `tablecells`): a header with Thai SARA AM, a banner span, a link, a number column, a merged cell; and one too wide for the pane
+    let cells_html = "<p>Intro paragraph before the table.</p><table border=\"1\"><tr><th>จำนวนเงิน</th><th>Item</th><th>Amount</th></tr><tr><td colspan=\"3\"><b>Banner row</b></td></tr><tr><td>A1</td><td><a href=\"https://example.com/i\">Oil filter</a></td><td>1,250</td></tr><tr><td>A2</td><td>Brake pad</td><td>33.5</td></tr><tr><td rowspan=\"2\">Merged</td><td>x</td><td>7</td></tr><tr><td>y</td><td>8</td></tr></table><p>ทำ text after the table.</p>";
+    st.ingest(format!("From: report@example.com\r\nTo: me@example.com\r\nSubject: Cells test\r\nDate: Tue, 02 Jan 2029 10:00:00 +0000\r\nMessage-ID: <cells1@x>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{cells_html}\r\n").as_bytes(), "INBOX").unwrap();
+    let wide_rows: String = (0..3).map(|r| format!("<tr>{}</tr>", (0..12).map(|c| format!("<td>Column-{c}-row-{r}</td>")).collect::<String>())).collect();
+    let wide_html = format!("<p>Ordinary text above a very wide table, long enough that it needs more than one line in a narrow pane, so that wrapping at the pane width and not at the width of the table can be seen.</p><table border=\"1\">{wide_rows}</table><p>After.</p>");
+    st.ingest(format!("From: report@example.com\r\nTo: me@example.com\r\nSubject: Wide cells test\r\nDate: Wed, 03 Jan 2029 10:00:00 +0000\r\nMessage-ID: <cells2@x>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{wide_html}\r\n").as_bytes(), "INBOX").unwrap();
     st.ingest("From: somchai@example.com\r\nTo: me@example.com\r\nSubject: RE: Order 4471\r\nDate: Sun, 02 Jan 2028 10:00:00 +0000\r\nMessage-ID: <chain1@x>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThanks, I will check and revert tomorrow. ขอบคุณครับ\r\n\r\nBest regards,\r\nSomchai\r\n\r\nFrom: Malee Suksan <malee@example.com>\r\nSent: Tuesday, December 12, 2023 4:17 PM\r\nTo: Somchai\r\nSubject: RE: Order 4471\r\n\r\nPlease confirm the order today. SECRETWORD-OLD\r\n\r\nFrom: Somchai <somchai@example.com>\r\nSent: Monday, December 11, 2023 9:02 AM\r\nSubject: Order 4471\r\n\r\nPlacing the order as discussed.\r\n".as_bytes(), "INBOX").unwrap();
     st.ingest("From: messy@example.com\r\nTo: me@example.com\r\nSubject: Messy styles test\r\nDate: Mon, 03 Jan 2028 10:00:00 +0000\r\nMessage-ID: <messy1@x>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p id=\"big\" style=\"font-size:30pt;margin:50px;line-height:3\">สวัสดี Big text</p><p>&nbsp;</p><p id=\"small\" style=\"font-size:7pt\">tiny</p><font id=\"f\" size=\"7\" face=\"Papyrus\">fonty</font><br><br><br><br><br><span id=\"red\" style=\"color:#f00\">red end</span>\r\n".as_bytes(), "INBOX").unwrap();
     {
@@ -1624,6 +1631,50 @@ pub fn web_checks(c: &Controller, check: &mut dyn FnMut(&str, bool, String)) {
     stop.store(true, Ordering::Relaxed);
     let _ = t.join();
 }
+
+/// Data tables drawn as real cells (NSTextTable) in the Rich tab: the cells, their spans, links, numbers right aligned, Thai SARA AM, a
+/// table too wide for the pane scrolling sideways with the text around it still wrapping at the pane width, and the view going back to
+/// normal for the next message. The suite turns the feature on for itself.
+pub fn tablecell_checks(c: &Controller, check: &mut dyn FnMut(&str, bool, String)) {
+    crate::prep::set_grid_tables(true);
+    c.set_tab(Tab::Rich);
+    select(c.sidebar(), 0);
+    c.query_now("");
+    let find = |subject: &str| (0..40).find(|r| c.row_now(*r).map(|x| x.subject == subject).unwrap_or(false));
+    let (Some(row), Some(wide)) = (find("Cells test"), find("Wide cells test")) else { crate::prep::set_grid_tables(false); return check("tablecells: fixtures present", false, String::new()) };
+    select(c.list(), row);
+    let cells = c.rich_cells_for_test();
+    check("tablecells: every cell of the table is a paragraph in a table block (3 + 1 + 3 + 3 + 3 + 2)", cells.len() == 15, format!("{}", cells.len()));
+    check("tablecells: the header row has three cells and the banner spans all three columns",
+        cells.iter().filter(|x| x.0 == 0).count() == 3 && cells.iter().any(|x| x.0 == 1 && x.2 == 0 && x.3 == 3), format!("{cells:?}"));
+    check("tablecells: the merged cell spans two rows", cells.iter().any(|x| x.0 == 4 && x.1 == 2 && x.2 == 0), format!("{cells:?}"));
+    check("tablecells: no row has cells drawn on top of one another (a measured layout of every row)", c.rich_stacked_rows_for_test() == 0, format!("{}", c.rich_stacked_rows_for_test()));
+    let t = c.rich_string();
+    check("tablecells: SARA AM is two characters inside the table and stays one outside it",
+        t.contains("\u{0E4D}\u{0E32}") && !t.contains("จำนวน") && t.contains("ทำ text after"), String::new());
+    check("tablecells: a link inside a cell is still a link", c.rich_link_at_for_test("Oil filter"), String::new());
+    let right = objc2_app_kit::NSTextAlignment::Right.0;
+    check("tablecells: the number column is right aligned and the text column is not",
+        c.rich_para_for_test("1,250").map(|p| p.0) == Some(right) && c.rich_para_for_test("Brake pad").map(|p| p.0) != Some(right), format!("{:?} {:?}", c.rich_para_for_test("1,250"), c.rich_para_for_test("Brake pad")));
+    let w = c.rich_width_for_test().unwrap_or((0.0, false, false));
+    check("tablecells: a table that fits leaves the view as it was (width follows the pane, no sideways scroller)", w.1 && !w.2, format!("{w:?}"));
+
+    select(c.list(), wide);
+    let (pane, w) = (c.rich_pane_width_for_test(), c.rich_width_for_test().unwrap_or((0.0, true, false)));
+    check("tablecells: a table wider than the pane makes the text container wider and the pane scrolls sideways", w.0 > pane + 50.0 && !w.1 && w.2, format!("pane {pane:.0} container {:.0} tracks {} scroller {}", w.0, w.1, w.2));
+    let tail = c.rich_para_for_test("Ordinary text above").map(|p| p.1).unwrap_or(0.0);
+    check("tablecells: the text around the table still wraps at the pane width (negative tail indent)", (tail + (w.0 - pane)).abs() < 1.0, format!("tail {tail:.0}, container - pane {:.0}", w.0 - pane));
+    check("tablecells: the wide table has all 36 cells and none stacked", c.rich_cells_for_test().len() == 36 && c.rich_stacked_rows_for_test() == 0, format!("{} cells, {} stacked", c.rich_cells_for_test().len(), c.rich_stacked_rows_for_test()));
+
+    // the next message is an ordinary one: the view is as before
+    if let Some(r) = find("HTML styles test") { select(c.list(), r); }
+    let w = c.rich_width_for_test().unwrap_or((0.0, false, true));
+    check("tablecells: the next message resets the view (width follows the pane, no sideways scroller)", w.1 && !w.2 && (w.0 - c.rich_pane_width_for_test()).abs() < 30.0, format!("{w:?} pane {:.0}", c.rich_pane_width_for_test()));
+    crate::prep::set_grid_tables(false);
+    c.set_tab(Tab::Text);
+    select(c.list(), row + 1); select(c.list(), row);
+}
+
 
 /// Data tables: stacked records in Text and Rich, and the Copy table button.
 pub fn table_checks(c: &Controller, check: &mut dyn FnMut(&str, bool, String)) {
