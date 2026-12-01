@@ -129,6 +129,10 @@ pub struct Ivars {
     web_clean: std::cell::Cell<bool>,
     /// Which earlier-message cards are open (all closed by default). Reset when another message is selected.
     open_blocks: RefCell<Vec<bool>>,
+    /// Text tab: which of the message's collapsed links are open (by index in `Rendered::text_links`); reset for the next message.
+    open_links: RefCell<Vec<bool>>,
+    /// Text tab: where each link is in the view now: (UTF-16 start, length, index, open, the URL), for the link attributes.
+    text_links16: RefCell<Vec<(usize, usize, usize, bool, String)>>,
     /// From, To, Cc: is the long list shown in full?
     open_fields: RefCell<[bool; 3]>,
     /// Where the fold links are in the header block: (field, start, length) in UTF-16 units from the start of the view.
@@ -612,6 +616,8 @@ impl Controller {
             look_btn: OnceCell::new(),
             web_clean: std::cell::Cell::new(true),
             open_blocks: RefCell::new(Vec::new()),
+            open_links: RefCell::new(Vec::new()),
+            text_links16: RefCell::new(Vec::new()),
             open_fields: RefCell::new([false; 3]),
             field_links: RefCell::new(Vec::new()),
             hidden_history: std::cell::Cell::new(0),
@@ -684,6 +690,7 @@ impl Controller {
             if !several { self.offer_receipt(); self.arm_mark_read(); } else { *self.ivars().receipt.borrow_mut() = None; self.show_receipt_buttons(false); }
             self.ivars().show_images.set(false);
             self.ivars().open_blocks.borrow_mut().clear();
+            self.ivars().open_links.borrow_mut().clear();
             *self.ivars().open_fields.borrow_mut() = [false; 3];
             self.show_message(if row < 0 || several { None } else { Some(row as usize) });
             if several { self.set_status(&format!("{} messages selected", table.selectedRowIndexes().count())); }
@@ -733,8 +740,26 @@ impl Controller {
         let base16 = out.encode_utf16().count();
         self.ivars().hidden_history.set(0);
         let marks = vec![];
-        // The Text tab prints what the sender wrote: the decoded text/plain part, untouched (CRLF drawn as a line break).
-        if m.has_plain { out += &m.text_raw.replace("\r\n", "\n").replace('\r', "\n"); }
+        // The Text tab prints the decoded text/plain part, lightly tidied (`render::tidy_plain`). Each URL that has something to hide is a
+        // short placeholder (`<host/…>`) until it is clicked; the click shows the address in place, another click hides it again.
+        self.ivars().text_links16.borrow_mut().clear();
+        if m.has_plain {
+            let open = self.ivars().open_links.borrow();
+            let (mut cursor, mut used16) = (0usize, out.encode_utf16().count());
+            for (i, l) in m.text_links.iter().enumerate() {
+                let (before, span) = (&m.text_raw[cursor..l.start], &m.text_raw[l.start..l.end]);
+                out += before;
+                used16 += before.encode_utf16().count();
+                let is_open = open.get(i).copied().unwrap_or(false);
+                let shown: String = if is_open { span.to_string() } else { format!("<{}{}/…>", if l.userinfo { "⚠ " } else { "" }, l.host) };
+                let len16 = shown.encode_utf16().count();
+                self.ivars().text_links16.borrow_mut().push((used16, len16, i, is_open, m.text_raw[l.url.0..l.url.1].to_string()));
+                out += &shown;
+                used16 += len16;
+                cursor = l.end;
+            }
+            out += &m.text_raw[cursor..];
+        }
         else { out += "(This message has no plain-text part. See the Rich or Web tab.)"; }
         if m.truncated { out += "\n\n[message truncated for display]"; }
         Some((out, marks, base16))
@@ -765,6 +790,15 @@ impl Controller {
                 }
             }
             self.apply_field_links(&attr);
+            // collapsed links: a click shows the address, hovering shows it too; an open one hides it again on a click
+            for (start, len, i, open, url) in self.ivars().text_links16.borrow().iter().filter(|(s, l, ..)| s + l <= total) {
+                if let Some(link) = NSURL::URLWithString(&NSString::from_str(&format!("textlink:{i}"))) {
+                    let r = NSRange::new(*start, *len);
+                    let tip: String = if *open { "Click to hide the address".to_string() } else { url.chars().take(600).collect() };
+                    attr.addAttribute_value_range(NSLinkAttributeName, &link, r);
+                    attr.addAttribute_value_range(NSToolTipAttributeName, &NSString::from_str(&tip), r);
+                }
+            }
             if let Some(storage) = tv.textStorage() { storage.setAttributedString(&attr); }
         }
     }
@@ -843,6 +877,7 @@ impl Controller {
             { let mut o = self.ivars().open_fields.borrow_mut(); o[i] = !o[i]; }
             return self.redraw_keep_scroll();
         }
+        if let Some(i) = url.strip_prefix("textlink:").and_then(|n| n.parse::<usize>().ok()) { return self.toggle_text_link(i); }
         match url.strip_prefix("mailblock:").and_then(|n| n.parse::<usize>().ok()) {
             Some(i) => self.toggle_block(i),
             None => self.handle_link(url, shown),
@@ -863,6 +898,18 @@ impl Controller {
             }
         }
     }
+
+    /// Show or hide the address of the i-th collapsed link of the Text tab.
+    pub fn toggle_text_link(&self, i: usize) {
+        {
+            let mut o = self.ivars().open_links.borrow_mut();
+            if o.len() <= i { o.resize(i + 1, false); }
+            o[i] = !o[i];
+        }
+        self.redraw_keep_scroll();
+    }
+
+    pub fn open_links_for_test(&self) -> Vec<bool> { self.ivars().open_links.borrow().clone() }
 
     pub fn toggle_block(&self, i: usize) {
         {

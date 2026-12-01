@@ -45,7 +45,7 @@ fn select(t: &NSTableView, row: usize) {
 pub const GROUPS: [(&str, &[&str]); 3] = [
     ("quick", &["list", "sidebar", "search", "cells"]),
     ("mail", &["list", "sidebar", "search", "cells", "tabs", "async", "columns", "refresh", "readstate", "flags", "receipt"]),
-    ("content", &["rich", "history", "view", "grid", "tables", "tablecells", "web", "recipients", "compose"]),
+    ("content", &["rich", "history", "view", "grid", "tables", "tablecells", "textlinks", "web", "recipients", "compose"]),
 ];
 
 fn only_names() -> Option<Vec<String>> {
@@ -233,7 +233,7 @@ pub fn run(c: &Controller) {
     if wants("tabs") { let t = std::time::Instant::now(); tab_checks(c, &mut check); println!("TIME tabs: {} ms", t.elapsed().as_millis()); }
     if c.store_dir().contains("mailapp-fixture") {
         type Suite = fn(&Controller, &mut dyn FnMut(&str, bool, String));
-        let suites: [(&str, Suite); 14] = [("rich", rich_checks), ("history", history_checks), ("view", view_checks), ("columns", column_checks), ("grid", grid_checks), ("recipients", recipient_checks), ("tables", table_checks), ("tablecells", tablecell_checks), ("web", web_checks), ("refresh", refresh_checks), ("readstate", read_state_checks), ("flags", flag_checks), ("receipt", receipt_checks), ("compose", compose_checks)];
+        let suites: [(&str, Suite); 15] = [("rich", rich_checks), ("history", history_checks), ("view", view_checks), ("columns", column_checks), ("grid", grid_checks), ("recipients", recipient_checks), ("tables", table_checks), ("tablecells", tablecell_checks), ("textlinks", textlink_checks), ("web", web_checks), ("refresh", refresh_checks), ("readstate", read_state_checks), ("flags", flag_checks), ("receipt", receipt_checks), ("compose", compose_checks)];
         for (name, f) in suites {
             if wants(name) { let t = std::time::Instant::now(); f(c, &mut check); println!("TIME {name}: {} ms", t.elapsed().as_millis()); }
         }
@@ -413,6 +413,8 @@ pub fn fixture(st: &Store) {
     let wide_rows: String = (0..3).map(|r| format!("<tr>{}</tr>", (0..12).map(|c| format!("<td>Column-{c}-row-{r}</td>")).collect::<String>())).collect();
     let wide_html = format!("<p>Ordinary text above a very wide table, long enough that it needs more than one line in a narrow pane, so that wrapping at the pane width and not at the width of the table can be seen.</p><table border=\"1\">{wide_rows}</table><p>After.</p>");
     st.ingest(format!("From: report@example.com\r\nTo: me@example.com\r\nSubject: Wide cells test\r\nDate: Wed, 03 Jan 2029 10:00:00 +0000\r\nMessage-ID: <cells2@x>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{wide_html}\r\n").as_bytes(), "INBOX").unwrap();
+    // plain text with links of every kind (suite `textlinks`)
+    st.ingest("From: news@example.com\r\nTo: me@example.com\r\nSubject: Links test\r\nDate: Thu, 04 Jan 2029 10:00:00 +0000\r\nMessage-ID: <links1@x>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello\r\n\r\n<https://www.example.com/long/path/that/hides/things?utm_source=news&id=12345>\r\n\r\nSee https://short.example/a?x=1 and https://bare.example now.\r\nMail mailto:me@example.com?subject=hi or https://paypal.com@evil.example/login?x=1.\r\n".as_bytes(), "INBOX").unwrap();
     st.ingest("From: somchai@example.com\r\nTo: me@example.com\r\nSubject: RE: Order 4471\r\nDate: Sun, 02 Jan 2028 10:00:00 +0000\r\nMessage-ID: <chain1@x>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThanks, I will check and revert tomorrow. ขอบคุณครับ\r\n\r\nBest regards,\r\nSomchai\r\n\r\nFrom: Malee Suksan <malee@example.com>\r\nSent: Tuesday, December 12, 2023 4:17 PM\r\nTo: Somchai\r\nSubject: RE: Order 4471\r\n\r\nPlease confirm the order today. SECRETWORD-OLD\r\n\r\nFrom: Somchai <somchai@example.com>\r\nSent: Monday, December 11, 2023 9:02 AM\r\nSubject: Order 4471\r\n\r\nPlacing the order as discussed.\r\n".as_bytes(), "INBOX").unwrap();
     st.ingest("From: messy@example.com\r\nTo: me@example.com\r\nSubject: Messy styles test\r\nDate: Mon, 03 Jan 2028 10:00:00 +0000\r\nMessage-ID: <messy1@x>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p id=\"big\" style=\"font-size:30pt;margin:50px;line-height:3\">สวัสดี Big text</p><p>&nbsp;</p><p id=\"small\" style=\"font-size:7pt\">tiny</p><font id=\"f\" size=\"7\" face=\"Papyrus\">fonty</font><br><br><br><br><br><span id=\"red\" style=\"color:#f00\">red end</span>\r\n".as_bytes(), "INBOX").unwrap();
     {
@@ -1694,6 +1696,49 @@ pub fn tablecell_checks(c: &Controller, check: &mut dyn FnMut(&str, bool, String
     crate::prep::set_grid_tables(false);
     c.set_tab(Tab::Text);
     select(c.list(), row + 1); select(c.list(), row);
+}
+
+
+/// The Text tab shows each URL that has something to hide as a short placeholder; a click shows that address in place, another hides it.
+pub fn textlink_checks(c: &Controller, check: &mut dyn FnMut(&str, bool, String)) {
+    c.set_tab(Tab::Text);
+    select(c.sidebar(), 0);
+    c.query_now("");
+    let Some(row) = (0..60).find(|r| c.row_now(*r).map(|x| x.subject == "Links test").unwrap_or(false)) else { return check("textlinks: fixture present", false, String::new()) };
+    select(c.list(), row);
+    let long = "https://www.example.com/long/path/that/hides/things?utm_source=news&id=12345";
+    let t = c.tab_view_text(Tab::Text);
+    check("textlinks: a long URL shows as a placeholder with its host and the path is not shown", t.contains("<www.example.com/…>") && !t.contains("utm_source") && !t.contains("/hides/"), t.lines().find(|l| l.contains("example.com")).unwrap_or("").to_string());
+    check("textlinks: a short URL with a query is collapsed too (no length threshold)", t.contains("<short.example/…>") && !t.contains("a?x=1"), String::new());
+    check("textlinks: a bare host and a mailto link are left as they are", t.contains("https://bare.example now.") && t.contains("mailto:me@example.com?subject=hi"), String::new());
+    check("textlinks: an address with a user part shows the real host and a warning mark", t.contains("<⚠ evil.example/…>") && !t.contains("paypal.com"), String::new());
+    check("textlinks: the sentence's full stop stays outside the link", t.contains("<⚠ evil.example/…>."), String::new());
+    // a link is a run of its own (the link attribute), but the font and size are the body's everywhere
+    let at16 = |needle: &str| t.find(needle).map(|b| t[..b].encode_utf16().count());
+    let fonts: Vec<_> = [at16("Hello"), at16("<www.example.com/…>"), at16("<short.example/…>"), at16("now.")].into_iter().map(|i| i.and_then(|i| c.style_at_for_test(Tab::Text, i)).map(|f| (f.0, f.1))).collect();
+    check("textlinks: a placeholder has the same font and size as the text around it", fonts.iter().all(|f| f.is_some() && *f == fonts[0]), format!("{fonts:?}"));
+    check("textlinks: every link starts collapsed", c.open_links_for_test().iter().all(|o| !*o), format!("{:?}", c.open_links_for_test()));
+
+    // click the first: that address opens in place, the others stay collapsed
+    let clicked = c.follow_link_for_test(Tab::Text, "<www.example.com/…>");
+    let t = c.tab_view_text(Tab::Text);
+    check("textlinks: a click shows the whole address in place, with the sender's brackets", clicked && t.contains(&format!("<{long}>")) && t.contains("<short.example/…>") && t.contains("<⚠ evil.example/…>"), String::new());
+    check("textlinks: only that link is open", c.open_links_for_test() == vec![true], format!("{:?}", c.open_links_for_test()));
+    // another click on the open address hides it again
+    let hidden = c.follow_link_for_test(Tab::Text, "https://www.example.com/long");
+    let t = c.tab_view_text(Tab::Text);
+    check("textlinks: a click on an open address hides it again", hidden && t.contains("<www.example.com/…>") && !t.contains("utm_source"), String::new());
+    // the state belongs to the message: after another message everything is collapsed again
+    c.follow_link_for_test(Tab::Text, "<short.example/…>");
+    check("textlinks: a link can be opened on its own", c.tab_view_text(Tab::Text).contains("https://short.example/a?x=1"), String::new());
+    select(c.list(), if row > 0 { row - 1 } else { row + 1 });
+    select(c.list(), row);
+    check("textlinks: the next message starts collapsed", c.open_links_for_test().iter().all(|o| !*o) && c.tab_view_text(Tab::Text).contains("<short.example/…>"), format!("{:?}", c.open_links_for_test()));
+    // the real text is untouched: opening everything gives back the tidied text
+    for i in 0..3 { c.toggle_text_link(i); }
+    check("textlinks: with every link open the text is the sender's", { let t = c.tab_view_text(Tab::Text); t.contains(long) && t.contains("https://short.example/a?x=1") && t.contains("https://paypal.com@evil.example/login?x=1") }, String::new());
+    select(c.list(), if row > 0 { row - 1 } else { row + 1 });
+    select(c.list(), row);
 }
 
 

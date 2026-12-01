@@ -12,6 +12,20 @@ pub struct Attachment {
     pub size: usize,
 }
 
+/// A URL of the plain text that the Text tab can collapse to a placeholder such as `<shop.example/…>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextLink {
+    /// Byte range in `Rendered::text_raw` that is replaced: the URL, with the `<` `>` the sender put round it when there are both.
+    pub start: usize,
+    pub end: usize,
+    /// The URL itself (inside that range).
+    pub url: (usize, usize),
+    /// What the placeholder shows: the host (and port), after any `user@`.
+    pub host: String,
+    /// The address has a `user@` part before the host: the classic disguise (`https://paypal.com@evil.example/…`).
+    pub userinfo: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Rendered {
     pub subject: String,
@@ -30,6 +44,8 @@ pub struct Rendered {
     pub text_raw: String,
     /// False when the message has no `text/plain` part at all (HTML only).
     pub has_plain: bool,
+    /// URLs in `text_raw` the Text tab shows as a short placeholder until clicked (see `find_text_links`).
+    pub text_links: Vec<TextLink>,
     /// Real attachments only: images embedded in the HTML body (Content-ID) are not listed.
     pub attachments: Vec<Attachment>,
     /// How many embedded (inline) parts were left out of `attachments`.
@@ -404,6 +420,47 @@ fn collapse_inline(l: &str) -> String {
     out
 }
 
+/// Most links collapsed in one message (more are left as they are: the placeholders must stay cheap to build).
+const MAX_TEXT_LINKS: usize = 5000;
+/// A placeholder shows at most this much of a host.
+const HOST_SHOWN: usize = 60;
+
+/// The `http(s)://` URLs of `t` that have something to hide (a path longer than `/`, a query or a fragment), for the Text tab to collapse.
+/// A URL ends at a space, a `<`, `>` or `"`, at the first character that is not ASCII (text glued to the link), and loses trailing
+/// punctuation and an unbalanced closing bracket. When the sender wrapped it in `<...>` the brackets are part of the replaced range.
+/// A bare `https://host` and everything that is not http(s) (`mailto:` too) is left alone.
+pub fn find_text_links(t: &str) -> Vec<TextLink> {
+    let b = t.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 8 <= b.len() && out.len() < MAX_TEXT_LINKS {
+        let scheme = if b[i..].len() >= 8 && b[i..i + 8].eq_ignore_ascii_case(b"https://") { 8 } else if b[i..].len() >= 7 && b[i..i + 7].eq_ignore_ascii_case(b"http://") { 7 } else { 0 };
+        // a scheme only counts at the start of a word (not inside `xhttp://`)
+        if scheme == 0 || (i > 0 && b[i - 1].is_ascii_alphanumeric()) { i += 1; continue; }
+        let mut j = i + scheme;
+        while j < b.len() && b[j].is_ascii() && !b[j].is_ascii_whitespace() && !matches!(b[j], b'<' | b'>' | b'"') { j += 1; }
+        // trailing punctuation is the sentence's, not the address's
+        loop {
+            let Some(&last) = b[i..j].last() else { break };
+            let open = |c: u8| b[i..j].iter().filter(|x| **x == c).count();
+            let unbalanced = (last == b')' && open(b')') > open(b'(')) || (last == b']' && open(b']') > open(b'['));
+            if matches!(last, b'.' | b',' | b';' | b':' | b'!' | b'?' | b'\'' | b'*') || unbalanced { j -= 1; } else { break; }
+        }
+        let url = &t[i..j];
+        let rest = &url[scheme..];
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, tail) = (&rest[..auth_end], &rest[auth_end..]);
+        let (userinfo, host) = match authority.rfind('@') { Some(at) => (true, &authority[at + 1..]), None => (false, authority) };
+        if host.is_empty() || tail.len() <= 1 { i = j.max(i + scheme); continue; } // nothing to hide, or no host to show
+        let wrapped = i > 0 && b[i - 1] == b'<' && b.get(j) == Some(&b'>');
+        let (start, end) = if wrapped { (i - 1, j + 1) } else { (i, j) };
+        let shown: String = if host.chars().count() > HOST_SHOWN { host.chars().take(HOST_SHOWN).chain(std::iter::once('…')).collect() } else { host.to_string() };
+        out.push(TextLink { start, end, url: (i, j), host: shown, userinfo });
+        i = end;
+    }
+    out
+}
+
 /// A line that is only a URL, with or without the `<...>` a converter puts round it (an empty link label leaves exactly this).
 fn url_only(l: &str) -> bool {
     let t = l.trim().trim_start_matches('<').trim_end_matches('>');
@@ -494,6 +551,7 @@ pub fn render(raw: &[u8]) -> Option<Rendered> {
         text_raw.truncate(n);
         truncated = true;
     }
+    let text_links = find_text_links(&text_raw);
     if body.len() > BODY_CAP {
         let mut n = BODY_CAP;
         while !body.is_char_boundary(n) { n -= 1; }
@@ -527,6 +585,7 @@ pub fn render(raw: &[u8]) -> Option<Rendered> {
         body_from_html,
         text_raw,
         has_plain,
+        text_links,
         attachments,
         inline_parts,
         from_list: mailboxes(m.from()),
@@ -562,6 +621,79 @@ mod tests {
         // transfer encoding and charset are decoded
         let qp = "From: a@x.example\r\nSubject: t\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\ncaf=E9 =\r\nok\r\n";
         assert_eq!(render(qp.as_bytes()).unwrap().text_raw, "café ok");
+    }
+
+    fn links(t: &str) -> Vec<(String, String, bool)> {
+        find_text_links(t).iter().map(|l| (t[l.start..l.end].to_string(), l.host.clone(), l.userinfo)).collect()
+    }
+
+    #[test]
+    fn long_urls_are_found_with_their_host_and_the_sender_s_brackets() {
+        let t = "See <https://www.shop.example/th/transport/?utm=abc&x=1> or https://a.example/p/q?r=1#frag now.";
+        assert_eq!(links(t), vec![
+            ("<https://www.shop.example/th/transport/?utm=abc&x=1>".to_string(), "www.shop.example".to_string(), false),
+            ("https://a.example/p/q?r=1#frag".to_string(), "a.example".to_string(), false)]);
+        // the brackets belong to the range only when both are there
+        let l = &find_text_links("x <https://a.example/p y")[0];
+        assert_eq!(&"x <https://a.example/p y"[l.start..l.end], "https://a.example/p");
+        // the url range is inside, without brackets
+        let t2 = "<https://a.example/p>";
+        let l = &find_text_links(t2)[0];
+        assert_eq!((&t2[l.url.0..l.url.1], l.start, l.end), ("https://a.example/p", 0, t2.len()));
+    }
+
+    #[test]
+    fn urls_with_nothing_to_hide_and_other_schemes_are_left_alone() {
+        for t in ["https://a.example", "https://a.example/", "http://a.example/", "mailto:x@a.example?subject=hello", "ftp://a.example/file", "see example.com/path", "xhttps://a.example/p", "https:///path", "http://"] {
+            assert!(find_text_links(t).is_empty(), "{t}");
+        }
+        // a query alone is something to hide
+        assert_eq!(links("https://a.example?x=1").len(), 1);
+    }
+
+    #[test]
+    fn trailing_punctuation_brackets_quotes_and_glued_text_do_not_belong_to_the_url() {
+        let ends = |t: &str| find_text_links(t).first().map(|l| t[l.url.0..l.url.1].to_string());
+        assert_eq!(ends("(see https://a.example/p/q)."), Some("https://a.example/p/q".into()));
+        assert_eq!(ends("https://a.example/wiki/Foo_(bar)."), Some("https://a.example/wiki/Foo_(bar)".into()), "a balanced bracket stays");
+        assert_eq!(ends("go to https://a.example/p/q, then"), Some("https://a.example/p/q".into()));
+        assert_eq!(ends("\"https://a.example/p\""), Some("https://a.example/p".into()));
+        assert_eq!(ends("https://a.example/p?x=1!!"), Some("https://a.example/p?x=1".into()));
+        // Thai text glued to the link ends it
+        assert_eq!(ends("https://a.example/p/qคลิกเลย"), Some("https://a.example/p/q".into()));
+        // two links on a line, and one at the very end of the text
+        assert_eq!(find_text_links("https://a.example/1 https://b.example/2").len(), 2);
+        assert_eq!(find_text_links("https://a.example/1").len(), 1);
+    }
+
+    #[test]
+    fn a_user_part_is_never_taken_for_the_host_and_is_flagged() {
+        let l = links("https://paypal.com@evil.example/login?x=1");
+        assert_eq!(l, vec![("https://paypal.com@evil.example/login?x=1".to_string(), "evil.example".to_string(), true)]);
+        let l = links("http://user:pw@host.example:8080/p");
+        assert_eq!((l[0].1.as_str(), l[0].2), ("host.example:8080", true));
+        assert_eq!(links("HTTPS://A.EXAMPLE/P")[0].1, "A.EXAMPLE", "the scheme is case-insensitive and the host is shown as written");
+    }
+
+    #[test]
+    fn links_are_found_in_order_without_overlap_in_any_script_and_never_panic() {
+        let t = "ลิงก์ https://a.example/ก\nhttps://b.example/x\n😀 https://c.example/y?z=1 <https://d.example/w>";
+        let found = find_text_links(t);
+        assert!(found.windows(2).all(|w| w[0].end <= w[1].start));
+        assert!(found.iter().all(|l| t.is_char_boundary(l.start) && t.is_char_boundary(l.end) && l.start < l.end && l.start <= l.url.0 && l.url.1 <= l.end));
+        for s in ["", "http", "https:/", "<https://", "<<<https://a.example/x>>>", "https://a.example/x>", "https://\u{200b}/x"] { let _ = find_text_links(s); }
+        // the host is cut at a sensible length
+        let long = format!("https://{}.example/p", "h".repeat(200));
+        assert!(find_text_links(&long)[0].host.chars().count() <= 61);
+    }
+
+    #[test]
+    fn render_lists_the_links_of_the_tidied_text() {
+        let raw = "From: a@x.example\r\nSubject: t\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHi\r\n\r\n  <https://a.example/p/q?x=1>\r\n\r\n<https://a.example/r/s>\r\n";
+        let r = render(raw.as_bytes()).unwrap();
+        assert_eq!(r.text_raw, "Hi\n\n<https://a.example/p/q?x=1>\n<https://a.example/r/s>");
+        assert_eq!(r.text_links.len(), 2);
+        assert!(r.text_links.iter().all(|l| &r.text_raw[l.start..l.start + 1] == "<"));
     }
 
     #[test]
