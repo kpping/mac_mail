@@ -471,26 +471,48 @@ fn url_only(l: &str) -> bool {
     (t.starts_with("http://") || t.starts_with("https://")) && !t.contains(char::is_whitespace)
 }
 
+/// Remove the indentation a paragraph (lines between blank lines) has in common from every line of it, so a block keeps its shape but sits at
+/// the left margin: a heading alone in its paragraph loses all of its indent, code at 4, 4, 6 and 8 spaces becomes 0, 0, 2 and 4. A paragraph
+/// holding an aligned block or a quoted line is left exactly as it was.
+fn dedent_paragraphs(lines: &mut [String], keep: &[bool]) {
+    let n = lines.len();
+    let mut i = 0;
+    while i < n {
+        if blank_line(&lines[i]) { i += 1; continue; }
+        let mut j = i;
+        while j < n && !blank_line(&lines[j]) { j += 1; }
+        let eligible = (i..j).all(|k| !keep[k] && !lines[k].trim_start().starts_with('>'));
+        if eligible {
+            let lead = |l: &str| l.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+            let common = (i..j).map(|k| lead(&lines[k])).min().unwrap_or(0);
+            if common > 0 {
+                for k in i..j {
+                    let cut = lines[k].char_indices().nth(common).map_or(lines[k].len(), |(b, _)| b);
+                    lines[k].drain(..cut);
+                }
+            }
+        }
+        i = j;
+    }
+}
+
 /// Width of a line's indentation (spaces and tabs), as it will be after the single leading space is removed.
 fn indent_of(l: &str) -> usize { if single_space(l) { 0 } else { l.chars().take_while(|c| *c == ' ' || *c == '\t').count() } }
 
 /// One space of indentation and then text: a converter's leftover (a space followed by a tab or another space is real indentation).
 fn single_space(l: &str) -> bool { let mut c = l.chars(); c.next() == Some(' ') && c.next().is_some_and(|x| x != ' ' && x != '\t') }
 
-/// Lines that are indented while the nearest non-blank line above and the one below are not (or do not exist): an indent on its own is a
-/// paragraph indent or centring leftover. Indentation that comes in a run of lines (code, nested quotes, signatures) is layout and is
-/// not listed. Quoted lines are never listed.
-fn lone_indented(lines: &[&str]) -> Vec<bool> {
-    let nonblank: Vec<usize> = (0..lines.len()).filter(|&i| !blank_line(lines[i])).collect();
+/// First lines of paragraphs that are indented while the line after them is not (or there is none): a typewriter paragraph indent or a
+/// centred leftover, not layout. An indented line in the middle of a paragraph (a sub-item) is structure and is never listed. Quoted lines
+/// are not listed. Called after the common indentation of every paragraph is gone, so a line that is alone in its paragraph is already flush left.
+fn paragraph_first_indents(lines: &[&str]) -> Vec<bool> {
     let mut out = vec![false; lines.len()];
-    for (k, &i) in nonblank.iter().enumerate() {
+    for i in 0..lines.len() {
         let l = lines[i];
-        if indent_of(l) == 0 || l.trim_start().starts_with('>') { continue; }
-        // the first line of the text is trimmed whatever its indent, so it counts as unindented
-        let eff = |k: usize| if k == 0 { 0 } else { indent_of(lines[nonblank[k]]) };
-        let before = k.checked_sub(1).map_or(0, eff);
-        let after = if k + 1 < nonblank.len() { eff(k + 1) } else { 0 };
-        if before == 0 && after == 0 { out[i] = true; }
+        if blank_line(l) || indent_of(l) == 0 || l.trim_start().starts_with('>') { continue; }
+        let first = i == 0 || blank_line(lines[i - 1]);
+        let next_flush = i + 1 >= lines.len() || blank_line(lines[i + 1]) || indent_of(lines[i + 1]) == 0;
+        if first && next_flush { out[i] = true; }
     }
     out
 }
@@ -498,23 +520,27 @@ fn lone_indented(lines: &[&str]) -> Vec<bool> {
 /// The light tidy of the Text tab, on the decoded plain text: line endings as `\n`; spaces at the end of every line removed; a single
 /// space of indentation (a leftover of converters) removed; runs of spaces inside a line cut to one; lines holding only invisible padding
 /// characters count as blank; blank lines at the top and bottom removed and any run of them cut to one (never more than two line breaks
-/// in a row), the indentation of a line that is indented alone between unindented lines removed (a paragraph indent), and no blank line between two lines that are only a URL (a converter's artifact: the list of links stays one block). Indentation of two or more spaces, quote markers, tabs and aligned blocks (tables) are the sender's layout and stay.
+/// in a row), the indentation each paragraph has in common removed (a block keeps its shape and sits at the left margin), the indentation of a
+/// paragraph's first line when the next line is flush left removed (a typewriter paragraph indent), and no blank line between two lines that are only a URL (a converter's artifact: the list of links stays one block). Indentation of two or more spaces, quote markers, tabs and aligned blocks (tables) are the sender's layout and stay.
 pub fn tidy_plain(s: &str) -> String {
     // the other space characters (no-break, en, em, thin ...) are spaces here: runs of them are indentation or gaps like any other, and a
     // monospace view has no use for the difference (Word writes memo headers with a run of en spaces)
     let s: String = s.replace("\r\n", "\n").replace('\r', "\n").chars().map(|c| if space_like(c) { ' ' } else { c }).collect();
     let lines: Vec<&str> = s.split('\n').map(|l| l.trim_end()).collect();
     let keep = aligned_lines(&lines);
-    let lone = lone_indented(&lines);
+    // one space of indentation goes first, then the indentation each paragraph has in common, then a line indented alone between unindented ones
+    let mut work: Vec<String> = lines.iter().enumerate().map(|(n, l)| if !keep[n] && single_space(l) { l[1..].to_string() } else { (*l).to_string() }).collect();
+    dedent_paragraphs(&mut work, &keep);
+    // removing a paragraph's common indent can leave one space (3 and 4 become 0 and 1): that is the converter's leftover again
+    for (n, l) in work.iter_mut().enumerate() { if !keep[n] && single_space(l) { l.remove(0); } }
+    let lone = { let refs: Vec<&str> = work.iter().map(String::as_str).collect(); paragraph_first_indents(&refs) };
     let mut out = String::with_capacity(s.len());
     let (mut blank, mut prev_url) = (0usize, false);
-    for (n, l) in lines.iter().enumerate() {
+    for (n, l) in work.iter().enumerate() {
         if blank_line(l) { blank += 1; continue; }
-        let line: String = if keep[n] { (*l).to_string() } else {
-            let single = single_space(l);
-            // an indented line alone between unindented ones is a paragraph indent or a centred leftover, not layout
-            let l = if lone[n] { l.trim_start() } else if single { &l[1..] } else { l };
-            collapse_inline(l)
+        let line: String = if keep[n] { l.clone() } else {
+            // an indented first line over flush-left lines is a paragraph indent or a centred leftover, not layout
+            collapse_inline(if lone[n] { l.trim_start() } else { l })
         };
         let is_url = url_only(&line);
         if out.is_empty() {
@@ -706,9 +732,9 @@ mod tests {
         assert_eq!(tidy_plain("a\r\n\r\n\r\n\r\nb"), "a\n\nb");
         assert_eq!(tidy_plain("a\n   \n\t\n \nb"), "a\n\nb", "lines of only spaces count as blank");
         assert_eq!(tidy_plain("a\r\rb"), "a\n\nb", "a lone CR is a line break");
-        assert_eq!(tidy_plain("   \n  top\n    kept\n    kept too\n"), "top\n    kept\n    kept too", "the first line is trimmed, a run of indented lines keeps its indent");
+        assert_eq!(tidy_plain("   \n  top\n    kept\n    kept too\n"), "top\n  kept\n  kept too", "the common indent goes, the structure under the first line stays");
         assert_eq!(tidy_plain(" \n\n \t"), "");
-        assert_eq!(tidy_plain("x \u{a0}\n  y"), "x\ny", "a no-break space at the end of a line goes too, and a lone indent with it");
+        assert_eq!(tidy_plain("x \u{a0}\n  y"), "x\n  y", "a no-break space at the end of a line goes too");
         for s in ["", "a", "a\n\nb", "  \n\n"] { assert_eq!(tidy_plain(&tidy_plain(s)), tidy_plain(s), "idempotent: {s:?}"); }
     }
 
@@ -731,16 +757,35 @@ mod tests {
         assert_eq!(tidy_plain("a\n \tb\n \tc"), "a\n \tb\n \tc");
         assert_eq!(tidy_plain(&tidy_plain("x\n\t \tmail@example.com\ny")), tidy_plain("x\n\t \tmail@example.com\ny"));
         // the first line is trimmed whatever its indent, so a line under it is judged against no indent (stable in one pass)
-        assert_eq!(tidy_plain("    title\n  second\nthird"), "title\nsecond\nthird");
-        assert_eq!(tidy_plain(&tidy_plain("    title\n  second\nthird")), "title\nsecond\nthird");
+        assert_eq!(tidy_plain("    title\n  second\nthird"), "title\n  second\nthird");
+        assert_eq!(tidy_plain(&tidy_plain("    title\n  second\nthird")), "title\n  second\nthird");
+        // each paragraph loses the indentation it has in common (the newsletter case: indented headings, one per paragraph)
+        assert_eq!(tidy_plain("A\n\n          Section Title\n\n    Caption\n\nB"), "A\n\nSection Title\n\nCaption\n\nB");
+        // a block keeps its shape relative to itself
+        assert_eq!(tidy_plain("intro\n\n    a\n      b\n    c\n\nend"), "intro\n\na\n  b\nc\n\nend");
+        // a whole message that is indented goes flush left
+        assert_eq!(tidy_plain("    one\n    two\n\n      three\n      four"), "one\ntwo\n\nthree\nfour");
+        // a paragraph that starts at the margin keeps the structure under it
+        assert_eq!(tidy_plain("Title:\n    one\n    two\n      three\nafter"), "Title:\n    one\n    two\n      three\nafter");
+        // quoted lines and aligned blocks are never dedented
+        assert_eq!(tidy_plain("a\n\n>      deep\n>    less\n\nb"), "a\n\n>      deep\n>    less\n\nb");
+        let table = "    Name        Value\n    alpha       1\n    beta        22";
+        assert_eq!(tidy_plain(&format!("x\n\n{table}\n\ny")), format!("x\n\n{table}\n\ny"));
+        // a paragraph indented 3 and 4 leaves one space after the common indent goes: it goes too
+        assert_eq!(tidy_plain("h\n\n   a\n    b\n\nz"), "h\n\na\nb\n\nz");
+        // stable in one pass
+        for t in ["A\n\n          Section Title\n\n    Caption\n\nB", "    t\n  u\n      v\n\n  w\n x", "h\n    a\n\n    b\n  c\n\n      d"] {
+            let once = tidy_plain(t);
+            assert_eq!(tidy_plain(&once), once, "stable for {t:?}");
+        }
         // a neighbour's single leading space goes too, so it does not make the indented line part of a run (stable in one pass)
-        assert_eq!(tidy_plain("a\n    b\n c"), "a\nb\nc");
+        assert_eq!(tidy_plain("a\n    b\n c"), "a\n    b\nc", "the neighbour's single space goes, the sub-item stays");
         assert_eq!(tidy_plain(&tidy_plain("a\n    b\n c\n\n      d\n e")), tidy_plain("a\n    b\n c\n\n      d\n e"));
         // an indented line alone between unindented ones loses its indent; a run of indented lines keeps it
         assert_eq!(tidy_plain("Dear all\n\n         lone note\nnext line"), "Dear all\n\nlone note\nnext line");
         assert_eq!(tidy_plain("    first of a paragraph\nwrapped\n\n    second paragraph\nwrapped again"), "first of a paragraph\nwrapped\n\nsecond paragraph\nwrapped again");
         assert_eq!(tidy_plain("code:\n    one\n    two\n      three\nafter"), "code:\n    one\n    two\n      three\nafter");
-        assert_eq!(tidy_plain("a\n    b\n\n    c\nd"), "a\n    b\n\n    c\nd", "two indented lines with only a blank between them are a run");
+        assert_eq!(tidy_plain("a\n    b\n\n    c\nd"), "a\n    b\n\nc\nd", "a sub-item in the middle of a paragraph stays, a paragraph indent goes");
         assert_eq!(tidy_plain("a\n>      quoted indent\nb"), "a\n>      quoted indent\nb");
         // a blank line between two URL-only lines is an artifact; between a URL and text it separates paragraphs
         assert_eq!(tidy_plain("Hi\n\n<https://a.example/x>\n\n<https://a.example/y>\nhttps://a.example/z\n\n\n<https://a.example/w>\n\nbye\n\nhttps://a.example/v\n\nmore"),
